@@ -1,0 +1,77 @@
+###########################################################
+#                                                         #
+# Copyright (c)                                           #
+#                                                         #
+# The Verifiable & Control-Theoretic Robotics (VECTR) Lab #
+# University of California, Los Angeles                   #
+#                                                         #
+# Authors: Kenny J. Chen, Ryan Nemiroff, Brett T. Lopez   #
+# Contact: {kennyjchen, ryguyn, btlopez}@ucla.edu         #
+#                                                         #
+###########################################################
+
+dlio:
+
+  frames:
+    odom: odom
+    baselink: base_link
+    lidar: os_sensor
+    imu: os_imu
+    # lidar: velodyne
+    # imu: imu
+
+  # map:
+  #   waitUntilMove: true
+  #   dense:
+  #     filtered: false
+  #   sparse:
+  #     frequency: 1.0
+  #     leafSize: 0.5
+
+  odom:
+
+    gravity: 9.80665
+
+    imu:
+      approximateGravity: false
+      calibration:
+        gyro: true
+        accel: true
+        time: 4
+      bufferSize: 50000
+
+    preprocessing:
+      cropBoxFilter:
+        size: 3.0
+      voxelFilter:
+        res: 1
+
+    keyframe:
+      threshD: 1.0
+      threshR: 45.0
+
+    submap:
+      keyframe:
+        knn: 10
+        kcv: 10
+        kcc: 10
+    gicp:
+      minNumPoints: 128
+      kCorrespondences: 10
+      maxCorrespondenceDistance: 0.5
+      maxIterations: 32
+      transformationEpsilon: 0.01
+      rotationEpsilon: 0.01
+      initLambdaFactor: 1e-9
+
+    geo:
+      Kp: 4.5
+      Kv: 11.25
+      Kq: 4.0
+      Kab: 2.25
+      Kgb: 1.0
+      abias_max: 5.0
+      gbias_max: 0.5
+  
+  misc:
+    publish_transforms: true

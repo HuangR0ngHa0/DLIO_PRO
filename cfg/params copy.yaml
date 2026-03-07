@@ -1,0 +1,94 @@
+###########################################################
+#                                                         #
+# Copyright (c)                                           #
+#                                                         #
+# The Verifiable & Control-Theoretic Robotics (VECTR) Lab #
+# University of California, Los Angeles                   #
+#                                                         #
+# Authors: Kenny J. Chen, Ryan Nemiroff, Brett T. Lopez   #
+# Contact: {kennyjchen, ryguyn, btlopez}@ucla.edu         #
+#                                                         #
+###########################################################
+
+
+
+dlio:
+
+  # 这里的参数主要用于坐标系的定义，对tf的输出有影响但不会影响源码的运行
+  frames:
+    odom: odom
+    baselink: base_link
+    lidar: os_sensor
+    imu: os_imu
+    # lidar: velodyne
+    # imu: imu
+
+  # map:
+  #   waitUntilMove: true
+  #   dense:
+  #     filtered: false
+  #   sparse:
+  #     frequency: 1.0
+  #     leafSize: 0.5
+
+  odom:
+# 用在哪：IMU 积分里：把世界系加速度的 z 分量减去 gravity_启动标定时（可选）重力对齐也用它作为目标重力模长设错会导致速度/高度漂移更快，去畸变轨迹也会偏。
+    gravity: 9.80665
+
+# 配置imu标定+imu数据缓存
+    imu:
+    # true时用重力来估计姿态，flase用imu来标定
+      # approximateGravity:为 true，用静止平均加速度方向估计初始姿态。如果为 false，则不使用重力近似，而是直接使用 IMU 数据进行标定和姿态估计。这可能会导致在初始阶段姿态估计不准确，特别是在 IMU 数据质量较差或存在较大噪声的情况下。因此，建议在 IMU 数据质量较好且环境条件允许的情况下启用 approximateGravity，以提高初始姿态估计的准确性和稳定性。
+      approximateGravity: false
+      
+      # imu标定的细节，包含是否启用陀螺仪和加速度计的标定功能，以及标定的时间长度和缓冲区大小。如果calibration为true，则会根据实际数据进行在线标定，以补偿IMU的误差和偏差。time表示标定的时间长度，单位为秒，bufferSize表示用于标定的数据缓冲区大小，单位为样本数。
+      calibration:
+        gyro: true
+        accel: true
+        time: 4
+      bufferSize: 50000
+
+# 预处理相关参数
+    preprocessing:
+    # 过滤掉自身的点云数据，size表示一个立方体的边长，单位为米，中心位于激光雷达所在的位置。这个参数可以根据实际情况进行调整，以确保能够有效地过滤掉自身的点云数据，同时保留周围环境的点云信息。
+      cropBoxFilter:
+        size: 3.0
+    # 体素滤波参数，res表示体素滤波的分辨率，单位为米。这个参数可以根据实际情况进行调整，以平衡点云的质量和计算量。较小的res值会保留更多的点云细节，但计算量较大；较大的res值会减少点云的数量，但可能会丢失一些细节信息。
+      voxelFilter:
+        res: 1
+# 关键帧选择阈值，threshD表示位置变化的阈值，单位为米，threshR表示旋转变化的阈值，单位为度。当当前帧与上一个关键帧之间的位置变化超过threshD或旋转变化超过threshR时，当前帧将被选为新的关键帧。这个参数可以根据实际情况进行调整，以确保能够有效地选择关键帧，同时避免过多或过少的关键帧。
+    keyframe:
+      threshD: 1.0
+      threshR: 45.0
+# submap相关参数，包含关键帧选择和GICP算法的配置。keyframe部分包含knn、kcv和kcc三个参数，分别表示用于关键帧选择的最近邻数量、关键帧之间的最大距离和关键帧之间的最大旋转角度。
+    submap:
+      keyframe:
+        knn: 10
+        kcv: 10
+        kcc: 10
+# 点云配准算法GICP的配置，包含最小点数、计算协方差时参考的最近邻数量、允许配对点的最大对应点距离、gicp最大迭代次数、变换收敛阈值和旋转收敛阈值，优化阻尼些参数可以根据实际情况进行调整，以提高点云配准的准确性和效率。
+    gicp:
+      minNumPoints: 128
+      kCorrespondences: 10
+      maxCorrespondenceDistance: 0.5
+      maxIterations: 32
+      transformationEpsilon: 0.01
+      rotationEpsilon: 0.01
+      initLambdaFactor: 1e-9
+
+# 对应处理逻辑，用lidar的回调产生的位姿修正imu积分产生的位姿
+# propagateState()：每来一条 IMU，用加速度/角速度积分更新 p, v, q
+# updateState()：每来一帧 LiDAR 并完成 GICP 后，用 LiDAR位姿与当前 state 的误差去修正 p, v, q，并顺便“学”出 bias
+    # 参数分别对应位置误差的比例增益、速度误差的比例增益、姿态误差的比例增益、加速度偏差的比例增益、陀螺仪偏差的比例增益，以及加速度偏差和陀螺仪偏差的最大值。这些参数可以根据实际情况进行调整，以提高系统的稳定性和响应速度。较高的增益值可能会导致系统过度响应，而较低的增益值可能会导致系统响应不足，因此需要根据具体应用场景进行调试和优化。
+    geo:
+      Kp: 4.5 
+      Kv: 11.25
+      Kq: 4.0
+      Kab: 2.25
+      Kgb: 1.0
+      abias_max: 5.0
+      gbias_max: 0.5
+
+# 是否发布坐标变换，publish_transforms为true表示发布坐标变换，false表示不发布坐标变换。发布坐标变换可以使得其他模块能够获取到当前的位姿信息，从而进行相应的处理和决策。如果不需要其他模块获取位姿信息，可以将该参数设置为false，以节省计算资源和通信带宽。
+  misc:
+    publish_transforms: true

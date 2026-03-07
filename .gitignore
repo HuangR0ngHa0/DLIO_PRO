@@ -1,0 +1,60 @@
+## Data / recordings (do not commit)
+bags/
+*.bag
+*.bag.active
+*.mcap
+*.pcd
+*.ply
+
+# Do not commit secrets
+.env
+
+# Ignore build and install directories
+build/
+devel/
+install/
+log/
+
+# Catkin workspace build artifacts (if present)
+../build/
+../devel/
+
+# Ignore Python cache files and artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Ignore C++ object files and libraries
+*.o
+*.a
+*.so
+*.lo
+
+# Ignore ROS and Gazebo log files
+*.db
+*.log
+
+# Ignore editor-specific files
+.vscode/
+*.swp
+*.swo
+*.swn
+*.bak
+*~
+*.sublime-*
+
+# Ignore temporary files
+*.tmp
+*.temp
+*.bak
+
+# Docker cache dirs (keep Dockerfile if you want it; you chose to delete Docker files)
+.docker/
+docker/.cache/
+
+# Ignore GitHub Actions cache
+.github/cache/
+
+# MACOS
+.DS_Store

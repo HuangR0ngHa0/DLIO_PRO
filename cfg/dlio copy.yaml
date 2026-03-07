@@ -1,0 +1,56 @@
+###########################################################
+#                                                         #
+# Copyright (c)                                           #
+#                                                         #
+# The Verifiable & Control-Theoretic Robotics (VECTR) Lab #
+# University of California, Los Angeles                   #
+#                                                         #
+# Authors: Kenny J. Chen, Ryan Nemiroff, Brett T. Lopez   #
+# Contact: {kennyjchen, ryguyn, btlopez}@ucla.edu         #
+#                                                         #
+###########################################################
+
+
+# 这里的参数主要雷达处理和IMU标定相关，雷达处理包括点云去畸变和体素滤波，IMU标定包括加速度计和陀螺仪的bias和scale factor，以及外参的平移向量和旋转矩阵。这些参数可以根据实际情况进行调整，以提高算法的性能和鲁棒性。
+
+
+dlio:
+
+  version: 1.1.1
+  # adaptive: true表示是否启用自适应功能，如果为true，则会根据实际情况自动调整算法的参数，以提高性能和鲁棒性。
+  # 主要是根据输入数据的质量和环境条件来调整算法的参数，例如点云的密度、IMU的噪声水平等，以适应不同的场景和应用需求，会改变如关键帧阈值、优化窗口大小等参数，以实现更好的性能和鲁棒性。
+  adaptive: true
+  # 雷达点云处理配置，分别是点云去畸变（deskew）和体素滤波（voxelize）。如果deskew为true，则会根据IMU数据对点云进行去畸变处理，以提高点云的质量和精度。如果voxelize为true，则会对点云进行体素滤波，以减少点云的数量和计算量，同时保留点云的结构信息。
+  pointcloud:
+    deskew: true
+    voxelize: true
+
+# bias ： 实际输入为零时的输出值，存在机械误差和环境因素引起的误差
+  imu:
+  # calibration：是否启用IMU标定功能，flase则使用下面的intrinsics参数进行补偿，true则根据实际数据进行在线标定
+    calibration: true
+  # 默认的IMU标定参数，包含加速度计和陀螺仪的bias和scale factor（sm）。如果calibration为true，则这些参数会被在线标定结果覆盖。
+    intrinsics:
+    # 加速度计的标定参数，包含bias和scale factor（sm）
+    # sm是一个3x3的矩阵，表示每个轴的scale factor以及轴间的耦合关系。理想情况下，sm应该是一个单位矩阵，但实际中可能存在一些非理想因素导致sm不是单位矩阵。
+      accel:
+        bias: [ 0.26072991, 0.04173179, 0.12931347 ]
+        sm:   [ 1.,  0.,  0.,
+                0.,  1.,  0.,
+                0.,  0.,  1. ]
+    # 陀螺仪的bias，表示当陀螺仪没有旋转时的输出值。
+      gyro:
+        bias: [ 0.01881908, -0.01950774, 0.00318885 ]
+  # 外参，包含基座到IMU和激光雷达的变换关系，分别表示为平移向量t和旋转矩阵R。这里假设IMU和激光雷达的坐标系与基座坐标系之间没有旋转关系，因此R是一个单位矩阵。
+  extrinsics:
+    baselink2imu:
+      t: [ 0.535747, 0.011775, 0.981645 ]
+      R: [ 1.,  0.,  0.,
+           0.,  1.,  0.,
+           0.,  0.,  1. ]
+    baselink2lidar:
+      t: [  0.542, 0., 1.048296 ] #-1535 - (-1068) = 0.467
+      R: [ 1.,  0.,  0.,
+           0.,  1.,  0.,
+           0.,  0.,  1. ]
+

@@ -1,0 +1,47 @@
+<launch>
+
+<!-- 启动里程计节点 -->
+<node name="dlio_odom_node" pkg="direct_lidar_inertial_odometry" type="dlio_odom_node" output="screen" clear_params="true">
+
+    <!-- 载入配置参数文件 -->
+
+    <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/dlio.yaml" command="load"/>
+    <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/params.yaml" command="load"/>
+
+    <!-- 重映射话题 -->
+
+        <!-- 对应话题为点云数据、imu数据、任务数据 -->
+    <remap from="~pointcloud" to="/velodyne_points"/>
+    <remap from="~imu" to="/imu/data"/>
+    <remap from="~mission" to="/state_machine/mission"/>
+
+        <!--对应话题为里程计、位姿（rviz里的坐标系）、路径（rviz里的路径线，位姿的集合）、关键帧对应位姿、关键帧点云、去畸变后点云  -->
+    <remap from="~odom" to="/dlio/odom_node/odom"/> 
+    <remap from="~pose"     to="/dlio/odom_node/pose"/>
+    <remap from="~path"     to="/dlio/odom_node/path"/>
+    <remap from="~kf_pose"  to="/dlio/odom_node/keyframes"/>
+    <remap from="~kf_cloud" to="/dlio/odom_node/pointcloud/keyframe"/>
+    <remap from="~deskewed" to="/dlio/odom_node/pointcloud/deskewed"/>
+
+</node>
+
+    <!-- 建图节点 -->
+<node name="dlio_mapping_node" pkg="direct_lidar_inertial_odometry" type="dlio_map_node" output="screen" clear_params="true">
+
+        <!-- 载入配置参数文件 -->    
+    <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/dlio.yaml" command="load"/>
+    <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/params.yaml" command="load"/>
+
+        <!-- 重映射话题 -->
+    
+    <remap from="~keyframes" to="/dlio/odom_node/pointcloud/keyframe"/>
+
+    <remap from="~map" to="/dlio/map_node/map"/>
+
+</node>
+
+    <!-- 可视化节点 -->
+<node name="rviz" pkg="rviz" type="rviz" args="-d $(find direct_lidar_inertial_odometry)/launch/dlio.rviz"/>   
+
+
+</launch>
