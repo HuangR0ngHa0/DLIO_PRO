@@ -13,6 +13,7 @@
 #include "dlio/dlio.h"
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
+#include <tf2_ros/static_transform_broadcaster.h>
 
 class dlio::OdomNode {
 
@@ -58,20 +59,30 @@ private:
   void getNextPose();
 
 //判断imu_buffer_中是否有满足时间范围的imu测量，并返回对应的迭代器  
+  // bool imuMeasFromTimeRange(double start_time, double end_time,
+  //                           boost::circular_buffer<ImuMeas>::reverse_iterator& begin_imu_it,
+  //                           boost::circular_buffer<ImuMeas>::reverse_iterator& end_imu_it);
+//这里不用迭代器了，直接返回一个vector（复制后的结果），保证线程安全，
   bool imuMeasFromTimeRange(double start_time, double end_time,
-                            boost::circular_buffer<ImuMeas>::reverse_iterator& begin_imu_it,
-                            boost::circular_buffer<ImuMeas>::reverse_iterator& end_imu_it);
+    std::vector<ImuMeas>& Imu_Windows);
 
-//从 IMU meas 序列做（近似）运动学积分，输出给定时间戳列表对应的 SE(3) 轨迹（每个时间一个 4x4）                           
+//从 IMU meas 序列做（近似）运动学积分，输出给定时间戳列表对应的 SE(3) 轨迹（每个时间一个 4x4）             
+//返回frames（每个点云对应时间的位姿信息）              
   std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>>
     integrateImu(double start_time, Eigen::Quaternionf q_init, Eigen::Vector3f p_init, Eigen::Vector3f v_init,
                  const std::vector<double>& sorted_timestamps);
+
+  // std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>>
+  //   integrateImuInternal(Eigen::Quaternionf q_init, Eigen::Vector3f p_init, Eigen::Vector3f v_init,
+  //                        const std::vector<double>& sorted_timestamps,
+  //                        boost::circular_buffer<ImuMeas>::reverse_iterator begin_imu_it,
+  //                        boost::circular_buffer<ImuMeas>::reverse_iterator end_imu_it);
+//针对imuMeasFromTimeRange优化的对应修改
   std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>>
     integrateImuInternal(Eigen::Quaternionf q_init, Eigen::Vector3f p_init, Eigen::Vector3f v_init,
                          const std::vector<double>& sorted_timestamps,
-                         boost::circular_buffer<ImuMeas>::reverse_iterator begin_imu_it,
-                         boost::circular_buffer<ImuMeas>::reverse_iterator end_imu_it);
-
+                         const std::vector<ImuMeas>& Imu_Windows);
+                          
   void propagateGICP();
 
   void propagateState();
@@ -127,6 +138,12 @@ private:
   // ROS Transform listener
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
+
+  // Static transform broadcaster for extrinsics
+  tf2_ros::StaticTransformBroadcaster static_tf_br_;
+
+  // De-duplicate dynamic TF by timestamp (publishToROS runs in detached threads)
+  std::atomic<uint64_t> last_dynamic_tf_stamp_ns_{0};
 
   // Flags
   std::atomic<bool> dlio_initialized;

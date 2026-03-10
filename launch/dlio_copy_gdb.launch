@@ -1,0 +1,31 @@
+<launch>
+
+  <!-- 用 gdb batch 模式运行 odom 节点：一旦 SIGSEGV 会打印 bt 并退出。
+       只启 odom（不启 map/rviz），减少干扰；参数加载与 dlio_copy.launch 完全一致。 -->
+
+  <node name="dlio_odom_node" pkg="direct_lidar_inertial_odometry" type="dlio_odom_node"
+        output="screen" clear_params="true"
+        launch-prefix="gdb -q --batch -ex 'set pagination off' -ex run -ex bt --args">
+
+    <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/dlio.yaml" command="load"/>
+    <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/params.yaml" command="load"/>
+
+        <!-- 离线 bag 回放建议覆盖（同 dlio_copy.launch）
+          注意：该实现的 CropBox 使用 setNegative(true)，size 越大删得越多；过大将导致空点云。 -->
+        <param name="dlio/odom/preprocessing/cropBoxFilter/size" value="1.0"/>
+    <param name="dlio/odom/preprocessing/voxelFilter/res" value="0.2"/>
+    <param name="dlio/odom/gicp/minNumPoints" value="64"/>
+
+    <remap from="~pointcloud" to="/velodyne_points"/>
+    <remap from="~imu" to="/imu/data"/>
+    <remap from="~mission" to="/state_machine/mission"/>
+
+    <remap from="~odom" to="/dlio/odom_node/odom"/>
+    <remap from="~pose"     to="/dlio/odom_node/pose"/>
+    <remap from="~path"     to="/dlio/odom_node/path"/>
+    <remap from="~kf_pose"  to="/dlio/odom_node/keyframes"/>
+    <remap from="~kf_cloud" to="/dlio/odom_node/pointcloud/keyframe"/>
+    <remap from="~deskewed" to="/dlio/odom_node/pointcloud/deskewed"/>
+  </node>
+
+</launch>

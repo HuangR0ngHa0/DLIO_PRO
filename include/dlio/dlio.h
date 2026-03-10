@@ -17,6 +17,7 @@
 #include <cpuid.h>
 #endif
 
+#include<vector>
 #include <ctime>
 #include <fstream>
 #include <future>
