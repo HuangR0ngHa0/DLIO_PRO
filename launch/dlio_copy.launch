@@ -8,6 +8,14 @@
     <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/dlio.yaml" command="load"/>
     <rosparam file="$(find direct_lidar_inertial_odometry)/cfg/params.yaml" command="load"/>
 
+        <!-- 针对离线 bag 回放：本实现的 CropBox 使用 setNegative(true)，含义是“移除盒子内部的点”（常用于去掉车体/近距离点）。
+             因此 size 设得越大，删得越多；设到 80m 会把绝大多数点全删光导致空点云。
+             这里把 size 调小以保留更多点，并配合更细的 voxel 分辨率与更低的 minNumPoints 以避免点数不足。 -->
+        <param name="dlio/odom/preprocessing/cropBoxFilter/size" value="1.0"/>
+        <param name="dlio/odom/preprocessing/voxelFilter/res" value="0.2"/>
+        <!-- 保险：如果你的点云仍然稀疏，可把 minNumPoints 再降一些，比如 64/32。 -->
+        <param name="dlio/odom/gicp/minNumPoints" value="64"/>
+
     <!-- 重映射话题 -->
 
         <!-- 对应话题为点云数据、imu数据、任务数据 -->

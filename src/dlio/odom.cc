@@ -16,6 +16,40 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
 
   this->getParams();
 
+  // Publish static extrinsics once to /tf_static.
+  // These transforms do not change over time and re-broadcasting them at scan rate
+  // can trigger TF_REPEATED_DATA warnings when multiple messages share the same stamp.
+  if (this->publish_transforms) {
+    geometry_msgs::TransformStamped static_tf;
+    static_tf.header.stamp = ros::Time::now();
+
+    // baselink -> imu
+    static_tf.header.frame_id = this->baselink_frame;
+    static_tf.child_frame_id = this->imu_frame;
+    static_tf.transform.translation.x = this->extrinsics.baselink2imu.t[0];
+    static_tf.transform.translation.y = this->extrinsics.baselink2imu.t[1];
+    static_tf.transform.translation.z = this->extrinsics.baselink2imu.t[2];
+    Eigen::Quaternionf q_imu(this->extrinsics.baselink2imu.R);
+    static_tf.transform.rotation.w = q_imu.w();
+    static_tf.transform.rotation.x = q_imu.x();
+    static_tf.transform.rotation.y = q_imu.y();
+    static_tf.transform.rotation.z = q_imu.z();
+    this->static_tf_br_.sendTransform(static_tf);
+
+    // baselink -> lidar
+    static_tf.header.frame_id = this->baselink_frame;
+    static_tf.child_frame_id = this->lidar_frame;
+    static_tf.transform.translation.x = this->extrinsics.baselink2lidar.t[0];
+    static_tf.transform.translation.y = this->extrinsics.baselink2lidar.t[1];
+    static_tf.transform.translation.z = this->extrinsics.baselink2lidar.t[2];
+    Eigen::Quaternionf q_lidar(this->extrinsics.baselink2lidar.R);
+    static_tf.transform.rotation.w = q_lidar.w();
+    static_tf.transform.rotation.x = q_lidar.x();
+    static_tf.transform.rotation.y = q_lidar.y();
+    static_tf.transform.rotation.z = q_lidar.z();
+    this->static_tf_br_.sendTransform(static_tf);
+  }
+
   this->num_threads_ = omp_get_max_threads();
 
   std::cout << "Number of threads: " << this->num_threads_ << std::endl;
@@ -401,6 +435,18 @@ void dlio::OdomNode::publishToROS(pcl::PointCloud<PointType>::ConstPtr published
     static tf2_ros::TransformBroadcaster br;
     geometry_msgs::TransformStamped transformStamped;
 
+    // De-duplicate TF publishes by stamp. This function runs in detached threads;
+    // when /clock is not advancing (e.g., bag paused/ended), repeated sends with
+    // identical stamps trigger TF_REPEATED_DATA warnings.
+    const uint64_t stamp_ns = this->imu_stamp.toNSec();
+    if (stamp_ns == 0) {
+      return;
+    }
+    const uint64_t prev_ns = this->last_dynamic_tf_stamp_ns_.exchange(stamp_ns);
+    if (prev_ns == stamp_ns) {
+      return;
+    }
+
     transformStamped.header.stamp = this->imu_stamp;
     transformStamped.header.frame_id = this->odom_frame;
     transformStamped.child_frame_id = this->baselink_frame;
@@ -413,41 +459,6 @@ void dlio::OdomNode::publishToROS(pcl::PointCloud<PointType>::ConstPtr published
     transformStamped.transform.rotation.x = this->state.q.x();
     transformStamped.transform.rotation.y = this->state.q.y();
     transformStamped.transform.rotation.z = this->state.q.z();
-
-    br.sendTransform(transformStamped);
-
-    //UNECESSARY SINCE WE ARE ALREADY PUBLISHING BASELINK TO OS_SENSOR
-    // transform: baselink to imu
-    transformStamped.header.stamp = this->imu_stamp;
-    transformStamped.header.frame_id = this->baselink_frame;
-    transformStamped.child_frame_id = this->imu_frame;
-
-    transformStamped.transform.translation.x = this->extrinsics.baselink2imu.t[0];
-    transformStamped.transform.translation.y = this->extrinsics.baselink2imu.t[1];
-    transformStamped.transform.translation.z = this->extrinsics.baselink2imu.t[2];
-
-    Eigen::Quaternionf q(this->extrinsics.baselink2imu.R);
-    transformStamped.transform.rotation.w = q.w();
-    transformStamped.transform.rotation.x = q.x();
-    transformStamped.transform.rotation.y = q.y();
-    transformStamped.transform.rotation.z = q.z();
-
-    br.sendTransform(transformStamped);
-
-    // transform: baselink to lidar
-    transformStamped.header.stamp = this->imu_stamp;
-    transformStamped.header.frame_id = this->baselink_frame;
-    transformStamped.child_frame_id = this->lidar_frame;
-
-    transformStamped.transform.translation.x = this->extrinsics.baselink2lidar.t[0];
-    transformStamped.transform.translation.y = this->extrinsics.baselink2lidar.t[1];
-    transformStamped.transform.translation.z = this->extrinsics.baselink2lidar.t[2];
-
-    Eigen::Quaternionf qq(this->extrinsics.baselink2lidar.R);
-    transformStamped.transform.rotation.w = qq.w();
-    transformStamped.transform.rotation.x = qq.x();
-    transformStamped.transform.rotation.y = qq.y();
-    transformStamped.transform.rotation.z = qq.z();
 
     br.sendTransform(transformStamped);
   }
@@ -611,6 +622,13 @@ void dlio::OdomNode::preprocessPoints() {
 
 void dlio::OdomNode::deskewPointcloud() {
 
+  if (!this->original_scan || this->original_scan->points.empty()) {
+    ROS_WARN_THROTTLE(1.0, "[DLIO] deskewPointcloud: empty input scan, skipping");
+    this->deskewed_scan = this->original_scan;
+    this->deskew_status = false;
+    return;
+  }
+
   pcl::PointCloud<PointType>::Ptr deskewed_scan_ (boost::make_shared<pcl::PointCloud<PointType>>());
   deskewed_scan_->points.resize(this->original_scan->points.size());
 
@@ -672,6 +690,13 @@ void dlio::OdomNode::deskewPointcloud() {
     unique_time_indices.push_back(it->index());
   }
   unique_time_indices.push_back(deskewed_scan_->points.size());
+
+  if (timestamps.empty()) {
+    ROS_WARN_THROTTLE(1.0, "[DLIO] deskewPointcloud: no timestamps extracted, skipping");
+    this->deskewed_scan = deskewed_scan_;
+    this->deskew_status = false;
+    return;
+  }
 
   int median_pt_index = timestamps.size() / 2;
   this->scan_stamp = timestamps[median_pt_index]; // set this->scan_stamp to the timestamp of the median point
@@ -759,7 +784,7 @@ void dlio::OdomNode::initializeDLIO() {
 }
 
 void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& pc) {
-  ROS_WARN("Received PointCloud! Timestamp: %f", pc->header.stamp.toSec());
+  // ROS_WARN("Received PointCloud! Timestamp: %f", pc->header.stamp.toSec());
   if (!mission_selected) return;
 
   std::unique_lock<decltype(this->main_loop_running_mutex)> lock(main_loop_running_mutex);
@@ -1081,6 +1106,7 @@ void dlio::OdomNode::callbackImu(const sensor_msgs::Imu::ConstPtr& imu_raw) {
     this->imu_meas.lin_accel = lin_accel_corrected;
     this->imu_meas.ang_vel = ang_vel_corrected;
 
+    //imu数据写入缓冲区，供后续积分使用
     // Store calibrated IMU measurements into imu buffer for manual integration later.
     this->mtx_imu.lock();
     this->imu_buffer.push_front(this->imu_meas);
@@ -1138,69 +1164,248 @@ void dlio::OdomNode::getNextPose() {
 
 }
 
+// bool dlio::OdomNode::imuMeasFromTimeRange(double start_time, double end_time,
+//                                           boost::circular_buffer<ImuMeas>::reverse_iterator& begin_imu_it,
+//                                           boost::circular_buffer<ImuMeas>::reverse_iterator& end_imu_it) {
+
+//   if (this->imu_buffer.empty() || this->imu_buffer.front().stamp < end_time) {
+//     // Wait for the latest IMU data
+//     std::unique_lock<decltype(this->mtx_imu)> lock(this->mtx_imu);
+//     this->cv_imu_stamp.wait(lock, [this, &end_time]{ return this->imu_buffer.front().stamp >= end_time; });
+//   }
+
+//   auto imu_it = this->imu_buffer.begin();
+
+//   auto last_imu_it = imu_it;
+//   imu_it++;
+//   while (imu_it != this->imu_buffer.end() && imu_it->stamp >= end_time) {
+//     last_imu_it = imu_it;
+//     imu_it++;
+//   }
+
+//   while (imu_it != this->imu_buffer.end() && imu_it->stamp >= start_time) {
+//     imu_it++;
+//   }
+
+//   if (imu_it == this->imu_buffer.end()) {
+//     // not enough IMU measurements, return false
+//     return false;
+//   }
+//   imu_it++;
+
+//   // Set reverse iterators (to iterate forward in time)
+//   end_imu_it = boost::circular_buffer<ImuMeas>::reverse_iterator(last_imu_it);
+//   begin_imu_it = boost::circular_buffer<ImuMeas>::reverse_iterator(imu_it);
+
+//   return true;
+// }
+
+
 bool dlio::OdomNode::imuMeasFromTimeRange(double start_time, double end_time,
-                                          boost::circular_buffer<ImuMeas>::reverse_iterator& begin_imu_it,
-                                          boost::circular_buffer<ImuMeas>::reverse_iterator& end_imu_it) {
+                                         std::vector<ImuMeas>& Imu_Windows) {
+  Imu_Windows.clear();
 
-  if (this->imu_buffer.empty() || this->imu_buffer.front().stamp < end_time) {
-    // Wait for the latest IMU data
+  // 1) 锁内等待：必须先判空再 front()
+  std::vector<ImuMeas> imu_all;
+  {
+    //创建一个rall互斥锁
     std::unique_lock<decltype(this->mtx_imu)> lock(this->mtx_imu);
-    this->cv_imu_stamp.wait(lock, [this, &end_time]{ return this->imu_buffer.front().stamp >= end_time; });
+    //等待imu回调存放数据，并验证是否已经存够足够的数据（关存了还不够，需要多次回调至存到了规定的结束时间之后）
+    this->cv_imu_stamp.wait(lock,
+    [this,end_time](){return !this->imu_buffer.empty() && this->imu_buffer.front().stamp >= end_time;});
+      
+    // 防御：至少要有两条 IMU 才能做 f1/f2
+    if (this->imu_buffer.size() < 2) {
+      ROS_WARN_THROTTLE(1.0, "[DLIO][IMU] imu_buffer too small: %zu", this->imu_buffer.size());
+      return false;
+    }
+    imu_all.reserve(this->imu_buffer.size());
+
+    // 2) 拷贝整个 buffer（按时间从旧到新）(这里遍历是要用上rbegin和rend)
+    for( auto it = this->imu_buffer.rbegin() ; it != this->imu_buffer.rend() ; ++it){
+      imu_all.push_back(*it);
+    }
+
+  } // 释放锁
+
+  // 3) 锁外：从 imu_all 切出覆盖 [start_time, end_time] 的窗口 存入 Imu_Windows 中
+  // 要保证：包含 <= start_time 的最近一条，以及 >= end_time 的第一条
+  // 简单扫描（更不容易写错）：
+  size_t idx_start = 0;// 最后一个 stamp <= start_time 的下标
+  size_t idx_end = 0;// 第一个 stamp >= end_time 的下标
+  bool found_start = false;
+  bool found_end = false;
+
+  for(size_t i=0 ; i<imu_all.size() ; ++i){
+    //先筛选出在start_time之前的最晚时间
+    if(imu_all[i].stamp <= start_time){
+      idx_start = i;
+      found_start = true;
+    }
+    //再筛选出在end_time后的最早时间
+    if( !found_end && imu_all[i].stamp>=end_time ){
+      idx_end = i;
+      found_end = true;
+    }
+
   }
-
-  auto imu_it = this->imu_buffer.begin();
-
-  auto last_imu_it = imu_it;
-  imu_it++;
-  while (imu_it != this->imu_buffer.end() && imu_it->stamp >= end_time) {
-    last_imu_it = imu_it;
-    imu_it++;
-  }
-
-  while (imu_it != this->imu_buffer.end() && imu_it->stamp >= start_time) {
-    imu_it++;
-  }
-
-  if (imu_it == this->imu_buffer.end()) {
-    // not enough IMU measurements, return false
+  if (!found_start || !found_end) {
+    if (!imu_all.empty()) {
+      ROS_WARN_THROTTLE(1.0,
+                        "[DLIO][IMU] window boundary not found: start=%.6f end=%.6f imu_all=[%.6f, %.6f] found_start=%d found_end=%d",
+                        start_time, end_time, imu_all.front().stamp, imu_all.back().stamp,
+                        static_cast<int>(found_start), static_cast<int>(found_end));
+    } else {
+      ROS_WARN_THROTTLE(1.0,
+                        "[DLIO][IMU] imu_all empty after copy: start=%.6f end=%.6f",
+                        start_time, end_time);
+    }
     return false;
   }
-  imu_it++;
+  if (idx_end < idx_start) {
+    ROS_WARN_THROTTLE(1.0,
+                      "[DLIO][IMU] invalid window indices: idx_start=%zu idx_end=%zu start=%.6f end=%.6f",
+                      idx_start, idx_end, start_time, end_time);
+    return false;
+  }
+  if (idx_end - idx_start + 1 < 2) {
+    ROS_WARN_THROTTLE(1.0,
+                      "[DLIO][IMU] window too small after crop: size=%zu start=%.6f end=%.6f",
+                      (idx_end - idx_start + 1), start_time, end_time);
+    return false;
+  }
 
-  // Set reverse iterators (to iterate forward in time)
-  end_imu_it = boost::circular_buffer<ImuMeas>::reverse_iterator(last_imu_it);
-  begin_imu_it = boost::circular_buffer<ImuMeas>::reverse_iterator(imu_it);
 
-  return true;
+  //半开区间”习惯：[begin, end)，所以你写 idx_end + 1 是为了包含 idx_end 这一条。
+  Imu_Windows.assign((imu_all.begin()+idx_start) , (imu_all.begin()+idx_end+1));
+  return Imu_Windows.size() >= 2;
+
+
 }
 
+
 std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>>
+
+// dlio::OdomNode::integrateImu(double start_time, Eigen::Quaternionf q_init, Eigen::Vector3f p_init,
+//                              Eigen::Vector3f v_init, const std::vector<double>& sorted_timestamps) {
+
+//   const std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>> empty;
+
+//   if (sorted_timestamps.empty() || start_time > sorted_timestamps.front()) {
+//     // invalid input, return empty vector
+//     return empty;
+//   }
+
+//   boost::circular_buffer<ImuMeas>::reverse_iterator begin_imu_it;
+//   boost::circular_buffer<ImuMeas>::reverse_iterator end_imu_it;
+//   if (this->imuMeasFromTimeRange(start_time, sorted_timestamps.back(), begin_imu_it, end_imu_it) == false) {
+//     // not enough IMU measurements, return empty vector
+//     return empty;
+//   }
+
+//   // Backwards integration to find pose at first IMU sample
+//   const ImuMeas& f1 = *begin_imu_it;
+//   const ImuMeas& f2 = *(begin_imu_it+1);
+
+//   // Time between first two IMU samples
+//   double dt = f2.dt;
+
+//   // Time between first IMU sample and start_time
+//   double idt = start_time - f1.stamp;
+
+//   // Angular acceleration between first two IMU samples
+//   Eigen::Vector3f alpha_dt = f2.ang_vel - f1.ang_vel;
+//   Eigen::Vector3f alpha = alpha_dt / dt;
+
+//   // Average angular velocity (reversed) between first IMU sample and start_time
+//   Eigen::Vector3f omega_i = -(f1.ang_vel + 0.5*alpha*idt);
+
+//   // Set q_init to orientation at first IMU sample
+//   q_init = Eigen::Quaternionf (
+//     q_init.w() - 0.5*( q_init.x()*omega_i[0] + q_init.y()*omega_i[1] + q_init.z()*omega_i[2] ) * idt,
+//     q_init.x() + 0.5*( q_init.w()*omega_i[0] - q_init.z()*omega_i[1] + q_init.y()*omega_i[2] ) * idt,
+//     q_init.y() + 0.5*( q_init.z()*omega_i[0] + q_init.w()*omega_i[1] - q_init.x()*omega_i[2] ) * idt,
+//     q_init.z() + 0.5*( q_init.x()*omega_i[1] - q_init.y()*omega_i[0] + q_init.w()*omega_i[2] ) * idt
+//   );
+//   q_init.normalize();
+
+//   // Average angular velocity between first two IMU samples
+//   Eigen::Vector3f omega = f1.ang_vel + 0.5*alpha_dt;
+
+//   // Orientation at second IMU sample
+//   Eigen::Quaternionf q2 (
+//     q_init.w() - 0.5*( q_init.x()*omega[0] + q_init.y()*omega[1] + q_init.z()*omega[2] ) * dt,
+//     q_init.x() + 0.5*( q_init.w()*omega[0] - q_init.z()*omega[1] + q_init.y()*omega[2] ) * dt,
+//     q_init.y() + 0.5*( q_init.z()*omega[0] + q_init.w()*omega[1] - q_init.x()*omega[2] ) * dt,
+//     q_init.z() + 0.5*( q_init.x()*omega[1] - q_init.y()*omega[0] + q_init.w()*omega[2] ) * dt
+//   );
+//   q2.normalize();
+
+//   // Acceleration at first IMU sample
+//   Eigen::Vector3f a1 = q_init._transformVector(f1.lin_accel);
+//   a1[2] -= this->gravity_;
+
+//   // Acceleration at second IMU sample
+//   Eigen::Vector3f a2 = q2._transformVector(f2.lin_accel);
+//   a2[2] -= this->gravity_;
+
+//   // Jerk between first two IMU samples
+//   Eigen::Vector3f j = (a2 - a1) / dt;
+
+//   // Set v_init to velocity at first IMU sample (go backwards from start_time)
+//   v_init -= a1*idt + 0.5*j*idt*idt;
+
+//   // Set p_init to position at first IMU sample (go backwards from start_time)
+//   p_init -= v_init*idt + 0.5*a1*idt*idt + (1/6.)*j*idt*idt*idt;
+
+//   return this->integrateImuInternal(q_init, p_init, v_init, sorted_timestamps, begin_imu_it, end_imu_it);
+// }
+
+
 dlio::OdomNode::integrateImu(double start_time, Eigen::Quaternionf q_init, Eigen::Vector3f p_init,
                              Eigen::Vector3f v_init, const std::vector<double>& sorted_timestamps) {
 
   const std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>> empty;
 
-  if (sorted_timestamps.empty() || start_time > sorted_timestamps.front()) {
-    // invalid input, return empty vector
+  if (sorted_timestamps.empty() || sorted_timestamps.front() < start_time) {
+    ROS_WARN_THROTTLE(1.0,
+                      "[DLIO][IMU] integrateImu invalid input: start=%.6f sorted_front=%s",
+                      start_time,
+                      sorted_timestamps.empty() ? "<empty>" : to_string_with_precision(sorted_timestamps.front(), 6).c_str());
     return empty;
   }
 
-  boost::circular_buffer<ImuMeas>::reverse_iterator begin_imu_it;
-  boost::circular_buffer<ImuMeas>::reverse_iterator end_imu_it;
-  if (this->imuMeasFromTimeRange(start_time, sorted_timestamps.back(), begin_imu_it, end_imu_it) == false) {
-    // not enough IMU measurements, return empty vector
+  std::vector<ImuMeas> Imu_Windows;
+  Imu_Windows.reserve(256);
+  if(!this->imuMeasFromTimeRange(start_time,sorted_timestamps.back(),Imu_Windows)){
+    ROS_WARN_THROTTLE(1.0,
+                      "[DLIO][IMU] imuMeasFromTimeRange failed: start=%.6f end=%.6f sorted=[%.6f, %.6f]",
+                      start_time, sorted_timestamps.back(),
+                      sorted_timestamps.front(), sorted_timestamps.back());
     return empty;
   }
 
+  
   // Backwards integration to find pose at first IMU sample
-  const ImuMeas& f1 = *begin_imu_it;
-  const ImuMeas& f2 = *(begin_imu_it+1);
+  const ImuMeas& f1 = Imu_Windows[0];
+  size_t f2_idx = 1;
+  while (f2_idx < Imu_Windows.size() && Imu_Windows[f2_idx].stamp <= f1.stamp) {
+    ++f2_idx;
+  }
+  if (f2_idx >= Imu_Windows.size()) {
+    return empty;
+  }
+  const ImuMeas& f2 = Imu_Windows[f2_idx];
 
-  // Time between first two IMU samples
-  double dt = f2.dt;
+  // Time between first two IMU samples (use stamps to be robust to dt==0)
+  const double dt = f2.stamp - f1.stamp;
 
   // Time between first IMU sample and start_time
   double idt = start_time - f1.stamp;
+
+  if (dt <= 0.0) {
+    return empty;
+  }
 
   // Angular acceleration between first two IMU samples
   Eigen::Vector3f alpha_dt = f2.ang_vel - f1.ang_vel;
@@ -1247,42 +1452,46 @@ dlio::OdomNode::integrateImu(double start_time, Eigen::Quaternionf q_init, Eigen
   // Set p_init to position at first IMU sample (go backwards from start_time)
   p_init -= v_init*idt + 0.5*a1*idt*idt + (1/6.)*j*idt*idt*idt;
 
-  return this->integrateImuInternal(q_init, p_init, v_init, sorted_timestamps, begin_imu_it, end_imu_it);
+  return this->integrateImuInternal(q_init, p_init, v_init, sorted_timestamps, Imu_Windows);
 }
 
+
 std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>>
+
 dlio::OdomNode::integrateImuInternal(Eigen::Quaternionf q_init, Eigen::Vector3f p_init, Eigen::Vector3f v_init,
                                      const std::vector<double>& sorted_timestamps,
-                                     boost::circular_buffer<ImuMeas>::reverse_iterator begin_imu_it,
-                                     boost::circular_buffer<ImuMeas>::reverse_iterator end_imu_it) {
+                                     const std::vector<ImuMeas>& Imu_Windows) {
 
   std::vector<Eigen::Matrix4f, Eigen::aligned_allocator<Eigen::Matrix4f>> imu_se3;
+
+  if(Imu_Windows.size() <2 ){return imu_se3;}
 
   // Initialization
   Eigen::Quaternionf q = q_init;
   Eigen::Vector3f p = p_init;
   Eigen::Vector3f v = v_init;
-  Eigen::Vector3f a = q._transformVector(begin_imu_it->lin_accel);
+  Eigen::Vector3f a = q._transformVector(Imu_Windows[0].lin_accel);
   a[2] -= this->gravity_;
 
-  // Iterate over IMU measurements and timestamps
-  auto prev_imu_it = begin_imu_it;
-  auto imu_it = prev_imu_it + 1;
+
 
   auto stamp_it = sorted_timestamps.begin();
 
-  for (; imu_it != end_imu_it; imu_it++) {
+  for(size_t k = 1; k< Imu_Windows.size() ; ++k){
+    const ImuMeas& f0 = Imu_Windows[k -1];
+    const ImuMeas& f = Imu_Windows[k ];
 
-    const ImuMeas& f0 = *prev_imu_it;
-    const ImuMeas& f = *imu_it;
+    const double dt = f.stamp - f0.stamp;
+    if (dt <= 0.0) {
+      continue;
+    }
 
-    // Time between IMU samples
-    double dt = f.dt;
-
-    // Angular acceleration
+     // Angular acceleration
     Eigen::Vector3f alpha_dt = f.ang_vel - f0.ang_vel;
     Eigen::Vector3f alpha = alpha_dt / dt;
 
+  
+   
     // Average angular velocity
     Eigen::Vector3f omega = f0.ang_vel + 0.5*alpha_dt;
 
@@ -1340,12 +1549,18 @@ dlio::OdomNode::integrateImuInternal(Eigen::Quaternionf q_init, Eigen::Vector3f 
     // Velocity
     v += a0*dt + 0.5*j_dt*dt;
 
-    prev_imu_it = imu_it;
+   
+  }
 
+  if (stamp_it != sorted_timestamps.end()) {
+    ROS_WARN_THROTTLE(1.0,
+                      "[DLIO][IMU] integrateImuInternal emitted fewer frames: emitted=%zu requested=%zu last_imu=%.6f last_req=%.6f",
+                      imu_se3.size(), sorted_timestamps.size(),
+                      Imu_Windows.back().stamp,
+                      sorted_timestamps.empty() ? 0.0 : sorted_timestamps.back());
   }
 
   return imu_se3;
-
 }
 
 void dlio::OdomNode::propagateGICP() {
@@ -1519,13 +1734,19 @@ void dlio::OdomNode::computeMetrics() {
 }
 
 void dlio::OdomNode::computeSpaciousness() {
-
+if(!this->original_scan || this->original_scan->points.empty()) {
+    // No valid scan data, push back 0 or some default value
+    this->metrics.spaciousness.push_back(0.f);
+    return;
+  }
   // compute range of points
   std::vector<float> ds;
+  //预留空间以避免多次分配内存
+  ds.reserve(this->original_scan->points.size());
 
-  for (int i = 0; i <= this->original_scan->points.size(); i++) {
-    float d = std::sqrt(pow(this->original_scan->points[i].x, 2) +
-                        pow(this->original_scan->points[i].y, 2));
+  for (size_t i = 0; i < this->original_scan->points.size(); i++) {
+    float d = std::sqrt((this->original_scan->points[i].x * this->original_scan->points[i].x) +
+    (this->original_scan->points[i].y * this->original_scan->points[i].y));
     ds.push_back(d);
   }
 
