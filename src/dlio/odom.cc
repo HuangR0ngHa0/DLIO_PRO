@@ -78,6 +78,21 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
   this->deskewed_pub = this->nh.advertise<sensor_msgs::PointCloud2>("deskewed", 1, true);
 
   this->publish_timer = this->nh.createTimer(ros::Duration(0.01), &dlio::OdomNode::publishPose, this);
+  this->stats_timer_   = this->nh.createTimer(ros::Duration(30.0), &dlio::OdomNode::printThreadPoolStats, this);
+
+  // Create a reusable bounded thread pool for background publish/observability work.
+  // Main publish pool: 2 workers — handles deskewed cloud, path/TF, keyframe publish
+  this->thread_pool_ = std::make_unique<dlio::ThreadPool>(
+      static_cast<size_t>(this->publish_worker_count_ > 0 ? this->publish_worker_count_ : 2),
+      static_cast<size_t>(this->publish_queue_capacity_ > 0 ? this->publish_queue_capacity_ : 4));
+  // Observation pool: 1 worker — handles metrics and debug (drop-oldest: always keep the freshest frame)
+  this->obs_pool_ = std::make_unique<dlio::ThreadPool>(
+      1,
+      static_cast<size_t>(this->obs_queue_capacity_ > 0 ? this->obs_queue_capacity_ : 2));
+    // Submap pool: 1 worker, bounded queue (typically 1) for buildKeyframesAndSubmap
+    this->submap_pool_ = std::make_unique<dlio::ThreadPool>(
+      1,
+      static_cast<size_t>(this->submap_queue_capacity_ > 0 ? this->submap_queue_capacity_ : 1));
 
   this->T = Eigen::Matrix4f::Identity();
   this->T_prior = Eigen::Matrix4f::Identity();
@@ -114,6 +129,7 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
   this->num_processed_keyframes = 0;
 
   this->submap_hasChanged = true;
+  this->new_submap_is_ready = true;
   this->submap_kf_idx_prev.clear();
 
   this->first_scan_stamp = 0.;
@@ -201,7 +217,21 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
 
 }
 
-dlio::OdomNode::~OdomNode() {}
+dlio::OdomNode::~OdomNode() {
+  // stop thread pools
+  if (this->thread_pool_) {
+    this->thread_pool_->stop();
+    this->thread_pool_.reset();
+  }
+  if (this->obs_pool_) {
+    this->obs_pool_->stop();
+    this->obs_pool_.reset();
+  }
+  if (this->submap_pool_) {
+    this->submap_pool_->stop();
+    this->submap_pool_.reset();
+  }
+}
 
 void dlio::OdomNode::getParams() {
 
@@ -266,6 +296,15 @@ void dlio::OdomNode::getParams() {
 
   // Misc
   ros::param::param<bool>("~dlio/misc/publish_transforms", this->publish_transforms, true);
+  ros::param::param<int>("~dlio/publish/worker_count", this->publish_worker_count_, 2);
+  // Publisher queue capacity (bounded)
+  ros::param::param<int>("~dlio/publish/queue_capacity", this->publish_queue_capacity_, 4);
+  ros::param::param<bool>("~dlio/publish/drop_oldest", this->publish_task_drop_oldest_, true);
+  ros::param::param<int>("~dlio/publish/block_timeout_ms", this->publish_task_block_timeout_ms_, 10);
+  // Observation pool (metrics + debug)
+  ros::param::param<int>("~dlio/observe/queue_capacity", this->obs_queue_capacity_, 2);
+  // Submap pool (buildKeyframesAndSubmap)
+  ros::param::param<int>("~dlio/submap/queue_capacity", this->submap_queue_capacity_, 1);
 
   // Extrinsics
   std::vector<float> t_default{0., 0., 0.};
@@ -363,6 +402,79 @@ void dlio::OdomNode::start() {
             << std::endl;
   std::cout << "+-------------------------------------------------------------------+" << std::endl;
 
+}
+
+void dlio::OdomNode::printThreadPoolStats(const ros::TimerEvent& /*e*/) {
+  if (this->thread_pool_) {
+    auto s = this->thread_pool_->getStats();
+    this->thread_pool_->resetStats();
+    ROS_INFO("[DLIO][PublishPool] (last 30 s)  enqueued=%-6lu  rejected=%-6lu  "
+             "dropped=%-6lu  block_timeout=%-6lu  peak_depth=%-6lu",
+             (unsigned long)s.enqueued,
+             (unsigned long)s.rejected,
+             (unsigned long)s.dropped,
+             (unsigned long)s.block_timeout,
+             (unsigned long)s.peak_depth);
+  }
+  if (this->obs_pool_) {
+    auto s = this->obs_pool_->getStats();
+    this->obs_pool_->resetStats();
+    ROS_INFO("[DLIO][ObsPool]     (last 30 s)  enqueued=%-6lu  rejected=%-6lu  "
+             "dropped=%-6lu  block_timeout=%-6lu  peak_depth=%-6lu",
+             (unsigned long)s.enqueued,
+             (unsigned long)s.rejected,
+             (unsigned long)s.dropped,
+             (unsigned long)s.block_timeout,
+             (unsigned long)s.peak_depth);
+  }
+  if (this->submap_pool_) {
+    auto s = this->submap_pool_->getStats();
+    this->submap_pool_->resetStats();
+    ROS_INFO("[DLIO][SubmapPool]  (last 30 s)  enqueued=%-6lu  rejected=%-6lu  "
+             "dropped=%-6lu  block_timeout=%-6lu  peak_depth=%-6lu",
+             (unsigned long)s.enqueued,
+             (unsigned long)s.rejected,
+             (unsigned long)s.dropped,
+             (unsigned long)s.block_timeout,
+             (unsigned long)s.peak_depth);
+  }
+
+  const uint64_t pub_n = this->publish_samples_.exchange(0, std::memory_order_relaxed);
+  const uint64_t obs_n = this->obs_samples_.exchange(0, std::memory_order_relaxed);
+  const uint64_t sub_n = this->submap_samples_.exchange(0, std::memory_order_relaxed);
+
+  const uint64_t pub_q_ns = this->publish_qwait_ns_sum_.exchange(0, std::memory_order_relaxed);
+  const uint64_t pub_e_ns = this->publish_exec_ns_sum_.exchange(0, std::memory_order_relaxed);
+  const uint64_t pub_t_ns = this->publish_e2e_ns_sum_.exchange(0, std::memory_order_relaxed);
+
+  const uint64_t obs_q_ns = this->obs_qwait_ns_sum_.exchange(0, std::memory_order_relaxed);
+  const uint64_t obs_e_ns = this->obs_exec_ns_sum_.exchange(0, std::memory_order_relaxed);
+
+  const uint64_t sub_q_ns = this->submap_qwait_ns_sum_.exchange(0, std::memory_order_relaxed);
+  const uint64_t sub_e_ns = this->submap_exec_ns_sum_.exchange(0, std::memory_order_relaxed);
+  const uint64_t sub_t_ns = this->submap_e2e_ns_sum_.exchange(0, std::memory_order_relaxed);
+
+  const double ns_to_ms = 1e-6;
+  if (pub_n > 0) {
+    ROS_INFO("[DLIO][Timing][publish] avg_queue_wait=%.3f ms  avg_exec=%.3f ms  avg_e2e=%.3f ms  n=%lu",
+             (pub_q_ns * ns_to_ms) / static_cast<double>(pub_n),
+             (pub_e_ns * ns_to_ms) / static_cast<double>(pub_n),
+             (pub_t_ns * ns_to_ms) / static_cast<double>(pub_n),
+             (unsigned long)pub_n);
+  }
+  if (obs_n > 0) {
+    ROS_INFO("[DLIO][Timing][observe] avg_queue_wait=%.3f ms  avg_exec=%.3f ms  n=%lu",
+             (obs_q_ns * ns_to_ms) / static_cast<double>(obs_n),
+             (obs_e_ns * ns_to_ms) / static_cast<double>(obs_n),
+             (unsigned long)obs_n);
+  }
+  if (sub_n > 0) {
+    ROS_INFO("[DLIO][Timing][submap] avg_queue_wait=%.3f ms  avg_exec=%.3f ms  avg_e2e=%.3f ms  n=%lu",
+             (sub_q_ns * ns_to_ms) / static_cast<double>(sub_n),
+             (sub_e_ns * ns_to_ms) / static_cast<double>(sub_n),
+             (sub_t_ns * ns_to_ms) / static_cast<double>(sub_n),
+             (unsigned long)sub_n);
+  }
 }
 
 void dlio::OdomNode::publishPose(const ros::TimerEvent& e) {
@@ -485,23 +597,29 @@ void dlio::OdomNode::publishCloud(pcl::PointCloud<PointType>::ConstPtr published
 
 }
 
+// publisherWorkerLoop has been removed in favor of reusable ThreadPool (see thread_pool.h/cc)
+
 void dlio::OdomNode::publishKeyframe(std::pair<std::pair<Eigen::Vector3f, Eigen::Quaternionf>, pcl::PointCloud<PointType>::ConstPtr> kf, ros::Time timestamp) {
 
-  // Push back
-  geometry_msgs::Pose p;
-  p.position.x = kf.first.first[0];
-  p.position.y = kf.first.first[1];
-  p.position.z = kf.first.first[2];
-  p.orientation.w = kf.first.second.w();
-  p.orientation.x = kf.first.second.x();
-  p.orientation.y = kf.first.second.y();
-  p.orientation.z = kf.first.second.z();
-  this->kf_pose_ros.poses.push_back(p);
+  {
+    std::lock_guard<std::mutex> lock(this->path_mutex);
 
-  // Publish
-  this->kf_pose_ros.header.stamp = timestamp;
-  this->kf_pose_ros.header.frame_id = this->odom_frame;
-  this->kf_pose_pub.publish(this->kf_pose_ros);
+    // Push back
+    geometry_msgs::Pose p;
+    p.position.x = kf.first.first[0];
+    p.position.y = kf.first.first[1];
+    p.position.z = kf.first.first[2];
+    p.orientation.w = kf.first.second.w();
+    p.orientation.x = kf.first.second.x();
+    p.orientation.y = kf.first.second.y();
+    p.orientation.z = kf.first.second.z();
+    this->kf_pose_ros.poses.push_back(p);
+
+    // Publish
+    this->kf_pose_ros.header.stamp = timestamp;
+    this->kf_pose_ros.header.frame_id = this->odom_frame;
+    this->kf_pose_pub.publish(this->kf_pose_ros);
+  }
 
   // publish keyframe scan for map
   if (this->vf_use_) {
@@ -817,9 +935,27 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
     return;
   }
 
-  // Compute Metrics
-  this->metrics_thread = std::thread( &dlio::OdomNode::computeMetrics, this );
-  this->metrics_thread.detach();
+  // Compute metrics opportunistically; drop oldest when the background queue is saturated.
+  if (this->obs_pool_) {
+    const auto metrics_enq_tp = std::chrono::steady_clock::now();
+    const bool metrics_accepted = this->obs_pool_->enqueue(
+      [this, metrics_enq_tp]() {
+        const auto start_tp = std::chrono::steady_clock::now();
+        this->obs_qwait_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(start_tp - metrics_enq_tp).count(),
+          std::memory_order_relaxed);
+        this->computeMetrics();
+        const auto end_tp = std::chrono::steady_clock::now();
+        this->obs_exec_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - start_tp).count(),
+          std::memory_order_relaxed);
+        this->obs_samples_.fetch_add(1, std::memory_order_relaxed);
+      },
+        dlio::ThreadPool::OverflowPolicy::DropOldest);
+    if (!metrics_accepted) {
+      ROS_WARN_THROTTLE(5.0, "metrics task rejected (obs pool full)");
+    }
+  }
 
   // Set Adaptive Parameters
   if (this->adaptive_params_) {
@@ -833,9 +969,7 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   if (this->keyframes.size() == 0) {
     this->initializeInputTarget();
     this->main_loop_running = false;
-    this->submap_future =
-      std::async( std::launch::async, &dlio::OdomNode::buildKeyframesAndSubmap, this, this->state );
-    this->submap_future.wait(); // wait until completion
+    this->scheduleSubmapBuild(this->state, true); // wait until first submap build completes
     return;
   }
 
@@ -848,8 +982,7 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   // Build keyframe normals and submap if needed (and if we're not already waiting)
   if (this->new_submap_is_ready) {
     this->main_loop_running = false;
-    this->submap_future =
-      std::async( std::launch::async, &dlio::OdomNode::buildKeyframesAndSubmap, this, this->state );
+    this->scheduleSubmapBuild(this->state, false);
   } else {
     lock.lock();
     this->main_loop_running = false;
@@ -872,16 +1005,113 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   } else {
     published_cloud = this->deskewed_scan;
   }
-  this->publish_thread = std::thread( &dlio::OdomNode::publishToROS, this, published_cloud, this->T_corr );
-  this->publish_thread.detach();
+  // Submit publish task to reusable thread pool. Use drop-oldest policy to keep latency.
+  auto cloud_copy = published_cloud;
+  Eigen::Matrix4f T_copy = this->T_corr;
+  State state_copy = this->state;
+  ros::Time imu_stamp_copy = this->imu_stamp;
+  ros::Time scan_header_stamp_copy = this->scan_header_stamp;
+
+  bool accepted = false;
+  if (this->thread_pool_) {
+    const auto publish_enq_tp = std::chrono::steady_clock::now();
+    accepted = this->thread_pool_->enqueue([this, cloud_copy, T_copy, state_copy, imu_stamp_copy, scan_header_stamp_copy, publish_enq_tp]() {
+      const auto start_tp = std::chrono::steady_clock::now();
+      this->publish_qwait_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(start_tp - publish_enq_tp).count(),
+          std::memory_order_relaxed);
+      // transform and publish deskewed cloud
+      pcl::PointCloud<PointType>::Ptr deskewed_scan_t_ (boost::make_shared<pcl::PointCloud<PointType>>());
+      pcl::transformPointCloud (*cloud_copy, *deskewed_scan_t_, T_copy);
+      sensor_msgs::PointCloud2 deskewed_ros;
+      pcl::toROSMsg(*deskewed_scan_t_, deskewed_ros);
+      deskewed_ros.header.stamp = scan_header_stamp_copy;
+      deskewed_ros.header.frame_id = this->odom_frame;
+      this->deskewed_pub.publish(deskewed_ros);
+
+      // publish path
+      geometry_msgs::PoseStamped p;
+      p.header.stamp = imu_stamp_copy;
+      p.header.frame_id = this->odom_frame;
+      p.pose.position.x = state_copy.p[0];
+      p.pose.position.y = state_copy.p[1];
+      p.pose.position.z = state_copy.p[2];
+      p.pose.orientation.w = state_copy.q.w();
+      p.pose.orientation.x = state_copy.q.x();
+      p.pose.orientation.y = state_copy.q.y();
+      p.pose.orientation.z = state_copy.q.z();
+      {
+        std::lock_guard<std::mutex> lg(this->path_mutex);
+        this->path_ros.poses.push_back(p);
+        this->path_pub.publish(this->path_ros);
+      }
+
+      // publish TF (de-duplicate by stamp)
+      if (this->publish_transforms) {
+        const uint64_t stamp_ns = imu_stamp_copy.toNSec();
+        if (stamp_ns != 0) {
+          const uint64_t prev_ns = this->last_dynamic_tf_stamp_ns_.exchange(stamp_ns);
+          if (prev_ns != stamp_ns) {
+            geometry_msgs::TransformStamped transformStamped;
+            transformStamped.header.stamp = imu_stamp_copy;
+            transformStamped.header.frame_id = this->odom_frame;
+            transformStamped.child_frame_id = this->baselink_frame;
+            transformStamped.transform.translation.x = state_copy.p[0];
+            transformStamped.transform.translation.y = state_copy.p[1];
+            transformStamped.transform.translation.z = state_copy.p[2];
+            transformStamped.transform.rotation.w = state_copy.q.w();
+            transformStamped.transform.rotation.x = state_copy.q.x();
+            transformStamped.transform.rotation.y = state_copy.q.y();
+            transformStamped.transform.rotation.z = state_copy.q.z();
+            tf2_ros::TransformBroadcaster br;
+            br.sendTransform(transformStamped);
+          }
+        }
+      }
+
+      const auto end_tp = std::chrono::steady_clock::now();
+      this->publish_exec_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - start_tp).count(),
+          std::memory_order_relaxed);
+      // e2e uses steady_clock to avoid time-base mismatch (bag stamp vs wall/sim time)
+      this->publish_e2e_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - publish_enq_tp).count(),
+          std::memory_order_relaxed);
+      this->publish_samples_.fetch_add(1, std::memory_order_relaxed);
+    },
+    this->publish_task_drop_oldest_
+      ? dlio::ThreadPool::OverflowPolicy::DropOldest
+      : dlio::ThreadPool::OverflowPolicy::Reject);
+  }
+  if (!accepted) {
+    ROS_WARN_THROTTLE(5.0, "publish task rejected (thread pool full)");
+  }
 
   // Update some statistics
   this->comp_times.push_back(ros::Time::now().toSec() - then);
   this->gicp_hasConverged = this->gicp.hasConverged();
 
-  // Debug statements and publish custom DLIO message
-  this->debug_thread = std::thread( &dlio::OdomNode::debug, this );
-  this->debug_thread.detach();
+  // Debug work is best-effort; drop oldest frame under backpressure.
+  if (this->obs_pool_) {
+    const auto debug_enq_tp = std::chrono::steady_clock::now();
+    const bool debug_accepted = this->obs_pool_->enqueue(
+      [this, debug_enq_tp]() {
+        const auto start_tp = std::chrono::steady_clock::now();
+        this->obs_qwait_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(start_tp - debug_enq_tp).count(),
+          std::memory_order_relaxed);
+        this->debug();
+        const auto end_tp = std::chrono::steady_clock::now();
+        this->obs_exec_ns_sum_.fetch_add(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - start_tp).count(),
+          std::memory_order_relaxed);
+        this->obs_samples_.fetch_add(1, std::memory_order_relaxed);
+      },
+        dlio::ThreadPool::OverflowPolicy::DropOldest);
+    if (!debug_accepted) {
+      ROS_WARN_THROTTLE(5.0, "debug task rejected (obs pool full)");
+    }
+  }
 
   this->geo.first_opt_done = true;
 
@@ -1131,7 +1361,7 @@ void dlio::OdomNode::callbackMission(const std_msgs::Int16& msg) {
 void dlio::OdomNode::getNextPose() {
 
   // Check if the new submap is ready to be used
-  this->new_submap_is_ready = (this->submap_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+  this->new_submap_is_ready = this->submap_build_ready_.load(std::memory_order_relaxed);
 
   if (this->new_submap_is_ready && this->submap_hasChanged) {
 
@@ -2086,6 +2316,68 @@ void dlio::OdomNode::buildSubmap(State vehicle_state) {
   }
 }
 
+bool dlio::OdomNode::scheduleSubmapBuild(const State& vehicle_state, bool wait_until_done) {
+  if (!this->submap_pool_) {
+    return false;
+  }
+
+  if (this->submap_build_running_.load(std::memory_order_relaxed)) {
+    if (wait_until_done) {
+      std::unique_lock<std::mutex> lk(this->submap_done_mutex_);
+      this->submap_done_cv_.wait(lk, [this] {
+        return !this->submap_build_running_.load(std::memory_order_relaxed);
+      });
+      return true;
+    }
+    ROS_WARN_THROTTLE(5.0, "submap build already running, skip scheduling");
+    return false;
+  }
+
+  this->submap_build_running_.store(true, std::memory_order_relaxed);
+  this->submap_build_ready_.store(false, std::memory_order_relaxed);
+
+  const auto enq_tp = std::chrono::steady_clock::now();
+  const bool accepted = this->submap_pool_->enqueue(
+      [this, vehicle_state, enq_tp]() {
+        const auto start_tp = std::chrono::steady_clock::now();
+        this->submap_qwait_ns_sum_.fetch_add(
+            (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(start_tp - enq_tp).count(),
+            std::memory_order_relaxed);
+
+        this->buildKeyframesAndSubmap(vehicle_state);
+
+        const auto end_tp = std::chrono::steady_clock::now();
+        this->submap_exec_ns_sum_.fetch_add(
+            (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - start_tp).count(),
+            std::memory_order_relaxed);
+        this->submap_e2e_ns_sum_.fetch_add(
+            (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - enq_tp).count(),
+            std::memory_order_relaxed);
+        this->submap_samples_.fetch_add(1, std::memory_order_relaxed);
+
+        this->submap_build_ready_.store(true, std::memory_order_relaxed);
+        this->submap_build_running_.store(false, std::memory_order_relaxed);
+        this->submap_done_cv_.notify_all();
+      },
+      dlio::ThreadPool::OverflowPolicy::Reject);
+
+  if (!accepted) {
+    this->submap_build_ready_.store(true, std::memory_order_relaxed);
+    this->submap_build_running_.store(false, std::memory_order_relaxed);
+    this->submap_done_cv_.notify_all();
+    ROS_WARN_THROTTLE(5.0, "submap build task rejected (submap pool full)");
+    return false;
+  }
+
+  if (wait_until_done) {
+    std::unique_lock<std::mutex> lk(this->submap_done_mutex_);
+    this->submap_done_cv_.wait(lk, [this] {
+      return !this->submap_build_running_.load(std::memory_order_relaxed);
+    });
+  }
+  return true;
+}
+
 void dlio::OdomNode::buildKeyframesAndSubmap(State vehicle_state) {
 
   // transform the new keyframe(s) and associated covariance list(s)
@@ -2112,8 +2404,30 @@ void dlio::OdomNode::buildKeyframesAndSubmap(State vehicle_state) {
     this->keyframes[i].second = transformed_keyframe;
     this->keyframe_normals[i] = transformed_covariances;
 
-    this->publish_keyframe_thread = std::thread( &dlio::OdomNode::publishKeyframe, this, this->keyframes[i], this->keyframe_timestamps[i] );
-    this->publish_keyframe_thread.detach();
+    if (this->thread_pool_) {
+      const auto kf_enq_tp = std::chrono::steady_clock::now();
+      const bool keyframe_accepted = this->thread_pool_->enqueue(
+          [this, keyframe = this->keyframes[i], timestamp = this->keyframe_timestamps[i], kf_enq_tp]() {
+            const auto start_tp = std::chrono::steady_clock::now();
+            this->publish_qwait_ns_sum_.fetch_add(
+                (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(start_tp - kf_enq_tp).count(),
+                std::memory_order_relaxed);
+            this->publishKeyframe(keyframe, timestamp);
+            const auto end_tp = std::chrono::steady_clock::now();
+            this->publish_exec_ns_sum_.fetch_add(
+                (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - start_tp).count(),
+                std::memory_order_relaxed);
+            this->publish_e2e_ns_sum_.fetch_add(
+                (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(end_tp - kf_enq_tp).count(),
+                std::memory_order_relaxed);
+            this->publish_samples_.fetch_add(1, std::memory_order_relaxed);
+          },
+          dlio::ThreadPool::OverflowPolicy::Block,
+          std::chrono::milliseconds(this->publish_task_block_timeout_ms_));
+      if (!keyframe_accepted) {
+        ROS_WARN_THROTTLE(5.0, "keyframe publish task rejected after backpressure timeout");
+      }
+    }
   }
 
   lock.unlock();

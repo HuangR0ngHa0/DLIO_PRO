@@ -15,6 +15,14 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_ros/static_transform_broadcaster.h>
 
+#include <deque>
+#include <condition_variable>
+#include <atomic>
+#include <thread>
+#include <memory>
+#include "dlio/thread_pool.h"
+
+
 class dlio::OdomNode {
 
 public:
@@ -39,6 +47,7 @@ private:
 //发布函数：发布位姿、发布点云、发布关键帧
 
   void publishPose(const ros::TimerEvent& e);
+  void printThreadPoolStats(const ros::TimerEvent& e);
 //
   void publishToROS(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud);
 //发布处理后并转换坐标系后的点云
@@ -109,12 +118,14 @@ private:
   void buildSubmap(State vehicle_state);
   //把更新的关键帧转换坐标系并拼接到子地图中
   void buildKeyframesAndSubmap(State vehicle_state);
+  bool scheduleSubmapBuild(const State& vehicle_state, bool wait_until_done);
   void pauseSubmapBuildIfNeeded();
 
   void debug();
 
   ros::NodeHandle nh;
   ros::Timer publish_timer;//发布位姿的定时器
+  ros::Timer stats_timer_;  // 定期打印线程池统计
 
   // Subscribers
   ros::Subscriber lidar_sub;
@@ -156,11 +167,39 @@ private:
   std::atomic<int> deskew_size;
   std::atomic<bool> mission_selected;
 
-  // Threads
-  std::thread publish_thread;
-  std::thread publish_keyframe_thread;
-  std::thread metrics_thread;
-  std::thread debug_thread;
+  // Reusable thread pool for background tasks
+  std::unique_ptr<dlio::ThreadPool> thread_pool_; // 主发布池: deskewed + keyframe (2 workers)
+  std::unique_ptr<dlio::ThreadPool> obs_pool_;    // 观测池: metrics + debug    (1 worker)
+  std::unique_ptr<dlio::ThreadPool> submap_pool_; // 子图池: buildKeyframesAndSubmap (1 worker)
+  int publish_worker_count_;
+  int publish_queue_capacity_;
+  int obs_queue_capacity_;
+  int submap_queue_capacity_;
+  bool publish_task_drop_oldest_;
+  int publish_task_block_timeout_ms_;
+  std::mutex path_mutex; // protects path_ros and kf_pose_ros when worker publishes
+
+  std::atomic<bool> submap_build_running_{false};
+  std::atomic<bool> submap_build_ready_{true};
+  std::mutex submap_done_mutex_;
+  std::condition_variable submap_done_cv_;
+
+  // Stage timing metrics (sum in ns + sample count), printed every 30s
+  std::atomic<uint64_t> publish_qwait_ns_sum_{0};
+  std::atomic<uint64_t> publish_exec_ns_sum_{0};
+  std::atomic<uint64_t> publish_e2e_ns_sum_{0};
+  std::atomic<uint64_t> publish_samples_{0};
+
+  std::atomic<uint64_t> obs_qwait_ns_sum_{0};
+  std::atomic<uint64_t> obs_exec_ns_sum_{0};
+  std::atomic<uint64_t> obs_samples_{0};
+
+  std::atomic<uint64_t> submap_qwait_ns_sum_{0};
+  std::atomic<uint64_t> submap_exec_ns_sum_{0};
+  std::atomic<uint64_t> submap_e2e_ns_sum_{0};
+  std::atomic<uint64_t> submap_samples_{0};
+
+  
 
   // Trajectory
   std::vector<std::pair<Eigen::Vector3f, Eigen::Quaternionf>> trajectory;
@@ -213,7 +252,6 @@ private:
   std::vector<int> submap_kf_idx_prev;
 
   bool new_submap_is_ready;
-  std::future<void> submap_future;
   std::condition_variable submap_build_cv;
   bool main_loop_running;
   std::mutex main_loop_running_mutex;
@@ -311,6 +349,8 @@ private:
     Velocity v;
     ImuBias b; // imu biases in body frame
   }; State state;
+
+  
 
 //位姿结构体，包含位置和姿态，分别是世界系位置和世界系姿态。lidarPose 由点云线程更新，imuPose 由IMU线程更新,作为updateState()中状态更新的中间变量，最后融合成state发布出去
   struct Pose {
