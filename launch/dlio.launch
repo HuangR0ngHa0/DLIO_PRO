@@ -15,7 +15,7 @@
   <!-- <param name="/use_sim_time" value="true" /> -->
 
   <arg name="robot_namespace" default="robot"/>
-  <arg name="rviz" default="false"/>
+  <arg name="rviz" default="true"/>
   <arg name="mapping" default="true"/>
 
   <!-- <arg name="pointcloud_topic" default="/ouster/points"/>

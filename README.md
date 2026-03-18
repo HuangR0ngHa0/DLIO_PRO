@@ -117,7 +117,7 @@ rostopic echo -n 1 /tf_static
 本仓库上游的 save_pcd 服务在当前代码中是注释状态。离线保存 map 更简单的方式是使用 pcl_ros 的 pointcloud_to_pcd：
 
 ```sh
-rosrun pcl_ros pointcloud_to_pcd input:=/dlio/map_node/map _prefix:=/tmp/dlio_map_
+rosrun pcl_ros pointcloud_to_pcd input:=/dlio/map_node/map _prefix:=/home/hag/dlio_ws/dlio_map_
 ```
 
 查看 PCD 可用：

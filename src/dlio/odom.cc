@@ -77,6 +77,9 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
   this->kf_cloud_pub = this->nh.advertise<sensor_msgs::PointCloud2>("kf_cloud", 1, true);
   this->deskewed_pub = this->nh.advertise<sensor_msgs::PointCloud2>("deskewed", 1, true);
 
+  // Ensure path header is always valid for RViz/TF lookups.
+  this->path_ros.header.frame_id = this->odom_frame;
+
   this->publish_timer = this->nh.createTimer(ros::Duration(0.01), &dlio::OdomNode::publishPose, this);
   this->stats_timer_   = this->nh.createTimer(ros::Duration(30.0), &dlio::OdomNode::printThreadPoolStats, this);
 
@@ -1042,6 +1045,8 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
       p.pose.orientation.z = state_copy.q.z();
       {
         std::lock_guard<std::mutex> lg(this->path_mutex);
+        this->path_ros.header.stamp = imu_stamp_copy;
+        this->path_ros.header.frame_id = this->odom_frame;
         this->path_ros.poses.push_back(p);
         this->path_pub.publish(this->path_ros);
       }
