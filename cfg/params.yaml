@@ -44,7 +44,7 @@ dlio:
       cropBoxFilter:
         size: 3.0
       voxelFilter:
-        res: 1
+        res: 0.05
 
     keyframe:
       threshD: 1.0
@@ -56,7 +56,7 @@ dlio:
         kcv: 10
         kcc: 10
     gicp:
-      minNumPoints: 128
+      minNumPoints: 64
       kCorrespondences: 10
       maxCorrespondenceDistance: 0.5
       maxIterations: 32
@@ -75,3 +75,20 @@ dlio:
   
   misc:
     publish_transforms: true
+
+  degraded:
+    close_metrics: true
+    close_debug: true
+    close_submap: true
+
+  health:
+    imu_dt_min: 0.0003
+    imu_dt_max: 0.02
+    imu_dt_low_oob_consecutive_limit: 10
+    time_sync_tolerance: 0.05
+    clear_grace_sec: 1.0
+
+  blackbox:
+    enabled: true
+    output_dir: /home/hag/dlio_ws/src/direct_lidar_inertial_odometry/blackbox
+    dump_cooldown_sec: 5.0

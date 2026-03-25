@@ -12,6 +12,80 @@
 
 #include "dlio/odom.h"
 
+namespace {
+
+bool ensureDirectoryRecursive(const std::string& path) {
+  if (path.empty()) {
+    return false;
+  }
+
+  std::string cur;
+  if (path[0] == '/') {
+    cur = "/";
+  }
+
+  std::stringstream ss(path);
+  std::string item;
+  while (std::getline(ss, item, '/')) {
+    if (item.empty()) {
+      continue;
+    }
+    if (!cur.empty() && cur.back() != '/') {
+      cur += "/";
+    }
+    cur += item;
+
+    struct stat st;
+    if (stat(cur.c_str(), &st) == 0) {
+      if (!S_ISDIR(st.st_mode)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string sanitizeName(std::string s) {
+  for (char &c : s) {
+    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) {
+      c = '_';
+    }
+  }
+  return s;
+}
+
+std::string formatFaultTimestamp(double unix_sec) {
+  std::time_t tt = static_cast<std::time_t>(unix_sec);
+  std::tm tm_buf;
+  localtime_r(&tt, &tm_buf);
+  char out[64] = {0};
+  std::strftime(out, sizeof(out), "%Y-%m-%d_%H-%M-%S", &tm_buf);
+  return std::string(out);
+}
+
+std::string escapeJson(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (char c : in) {
+    switch (c) {
+      case '\\': out += "\\\\"; break;
+      case '"': out += "\\\""; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
+} // namespace
+
 dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_listener_(tf_buffer_) {
 
   this->getParams();
@@ -73,6 +147,8 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
   this->odom_pub     = this->nh.advertise<nav_msgs::Odometry>("odom", 1, true);
   this->pose_pub     = this->nh.advertise<geometry_msgs::PoseStamped>("pose", 1, true);
   this->path_pub     = this->nh.advertise<nav_msgs::Path>("path", 1, true);
+  this->health_state_pub = this->nh.advertise<std_msgs::String>("health_state", 1, true);
+  this->diagnostics_pub = this->nh.advertise<diagnostic_msgs::DiagnosticArray>("/diagnostics", 1, true);
   this->kf_pose_pub  = this->nh.advertise<geometry_msgs::PoseArray>("kf_pose", 1, true);
   this->kf_cloud_pub = this->nh.advertise<sensor_msgs::PointCloud2>("kf_cloud", 1, true);
   this->deskewed_pub = this->nh.advertise<sensor_msgs::PointCloud2>("deskewed", 1, true);
@@ -82,6 +158,8 @@ dlio::OdomNode::OdomNode(ros::NodeHandle node_handle) : nh(node_handle), tf_list
 
   this->publish_timer = this->nh.createTimer(ros::Duration(0.01), &dlio::OdomNode::publishPose, this);
   this->stats_timer_   = this->nh.createTimer(ros::Duration(30.0), &dlio::OdomNode::printThreadPoolStats, this);
+  this->diagnostics_timer_ = this->nh.createTimer(ros::Duration(1.0), &dlio::OdomNode::publishDiagnostics, this);
+  this->publishHealthState();
 
   // Create a reusable bounded thread pool for background publish/observability work.
   // Main publish pool: 2 workers — handles deskewed cloud, path/TF, keyframe publish
@@ -236,6 +314,292 @@ dlio::OdomNode::~OdomNode() {
   }
 }
 
+const char* dlio::OdomNode::faultCodeToString(FaultCode code) const {
+  switch (code) {
+    case FaultCode::TIME_SYNC_ERROR:
+      return "TIME_SYNC_ERROR";
+    case FaultCode::DT_OUT_OF_BOUNDS:
+      return "DT_OUT_OF_BOUNDS";
+    case FaultCode::STAMP_NOT_MONOTONIC:
+      return "STAMP_NOT_MONOTONIC";
+    case FaultCode::FRAME_MISMATCH:
+      return "FRAME_MISMATCH";
+    default:
+      return "UNKNOWN_FAULT";
+  }
+}
+
+const char* dlio::OdomNode::healthStateToString(HealthState state) const {
+  switch (state) {
+    case HealthState::RUN:
+      return "RUN";
+    case HealthState::DEGRADED:
+      return "DEGRADED";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+void dlio::OdomNode::publishHealthState() {
+  std_msgs::String msg;
+  msg.data = this->healthStateToString(this->health_state_);
+  this->health_state_pub.publish(msg);
+}
+
+void dlio::OdomNode::dumpBlackbox(FaultCode code,
+                                  const ros::Time& event_time,
+                                  const std::string& detail,
+                                  uint64_t fault_count_snapshot) {
+  if (!this->blackbox_enabled_) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(this->blackbox_mtx_);
+
+  if (!this->last_blackbox_dump_time_.isZero()) {
+    const double dt = (event_time - this->last_blackbox_dump_time_).toSec();
+    if (dt >= 0.0 && dt < this->blackbox_dump_cooldown_sec_) {
+      return;
+    }
+  }
+
+  this->last_blackbox_dump_time_ = event_time;
+
+  if (!ensureDirectoryRecursive(this->blackbox_output_dir_)) {
+    ROS_ERROR_THROTTLE(1.0, "[DLIO][Blackbox] failed to create output dir: %s", this->blackbox_output_dir_.c_str());
+    return;
+  }
+
+  const uint64_t seq = this->blackbox_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  const ros::WallTime dump_wall_time = ros::WallTime::now();
+  const std::string dir_name = this->blackbox_output_dir_ + "/"
+                             + formatFaultTimestamp(dump_wall_time.toSec()) + "_"
+                             + sanitizeName(this->faultCodeToString(code)) + "_"
+                             + std::to_string(seq);
+
+  if (!ensureDirectoryRecursive(dir_name)) {
+    ROS_ERROR_THROTTLE(1.0, "[DLIO][Blackbox] failed to create event dir: %s", dir_name.c_str());
+    return;
+  }
+
+  const uint64_t lidar_cnt = this->lidar_frame_count_.load(std::memory_order_relaxed);
+  const uint64_t imu_cnt = this->imu_frame_count_.load(std::memory_order_relaxed);
+  const uint64_t imu_since_lidar = this->imu_frames_since_last_lidar_.load(std::memory_order_relaxed);
+
+  std::ofstream summary(dir_name + "/summary.json", std::ios::out | std::ios::trunc);
+  if (summary.is_open()) {
+    summary << "{\n";
+    summary << "  \"dump_wall_time\": " << dump_wall_time.toSec() << ",\n";
+    summary << "  \"event_time\": " << event_time.toSec() << ",\n";
+    summary << "  \"fault_code\": \"" << this->faultCodeToString(code) << "\",\n";
+    summary << "  \"fault_count\": " << fault_count_snapshot << ",\n";
+    summary << "  \"detail\": \"" << escapeJson(detail) << "\",\n";
+    summary << "  \"health_state\": \"" << this->healthStateToString(this->health_state_) << "\",\n";
+    summary << "  \"sensor\": {\n";
+    summary << "    \"last_lidar_stamp\": " << this->last_lidar_sensor_stamp_sec_ << ",\n";
+    summary << "    \"last_imu_stamp\": " << this->last_imu_sensor_stamp_sec_ << ",\n";
+    summary << "    \"lidar_frame_count\": " << lidar_cnt << ",\n";
+    summary << "    \"imu_frame_count\": " << imu_cnt << ",\n";
+    summary << "    \"imu_frames_since_last_lidar\": " << imu_since_lidar << "\n";
+    summary << "  },\n";
+    summary << "  \"health_params\": {\n";
+    summary << "    \"imu_dt_min\": " << this->imu_dt_min_sec_ << ",\n";
+    summary << "    \"imu_dt_max\": " << this->imu_dt_max_sec_ << ",\n";
+    summary << "    \"time_sync_tolerance\": " << this->time_sync_tolerance_sec_ << ",\n";
+    summary << "    \"clear_grace_sec\": " << this->health_clear_grace_sec_ << "\n";
+    summary << "  },\n";
+    summary << "  \"degraded_policy\": {\n";
+    summary << "    \"close_metrics\": " << (this->degraded_close_metrics_ ? "true" : "false") << ",\n";
+    summary << "    \"close_debug\": " << (this->degraded_close_debug_ ? "true" : "false") << ",\n";
+    summary << "    \"close_submap\": " << (this->degraded_close_submap_ ? "true" : "false") << "\n";
+    summary << "  }\n";
+    summary << "}\n";
+    summary.close();
+  }
+
+  std::ofstream timeline(dir_name + "/timeline.csv", std::ios::out | std::ios::trunc);
+  if (timeline.is_open()) {
+    timeline << "event_time,fault_code,fault_count,health_state,last_lidar_stamp,last_imu_stamp\n";
+    timeline << event_time.toSec() << ","
+             << this->faultCodeToString(code) << ","
+             << fault_count_snapshot << ","
+             << this->healthStateToString(this->health_state_) << ","
+             << this->last_lidar_sensor_stamp_sec_ << ","
+             << this->last_imu_sensor_stamp_sec_ << "\n";
+    timeline.close();
+  }
+
+  ROS_WARN("[DLIO][Blackbox] dump saved: %s", dir_name.c_str());
+}
+
+bool dlio::OdomNode::isDegradedState() {
+  std::lock_guard<std::mutex> lk(this->health_mtx_);
+  return this->health_state_ == HealthState::DEGRADED;
+}
+
+void dlio::OdomNode::transitionHealthState(HealthState to_state,
+                                           const ros::Time& event_time,
+                                           const std::string& reason,
+                                           double dt) {
+  if (to_state == this->health_state_) {
+    return;
+  }
+
+  const HealthState from_state = this->health_state_;
+
+  this->health_state_ = to_state;
+
+  if (dt >= 0.0) {
+    ROS_WARN("[DLIO][Health] transition %s -> %s reason=%s dt=%.6f t=%.6f",
+             this->healthStateToString(from_state),
+             this->healthStateToString(to_state),
+             reason.c_str(),
+             dt,
+             event_time.toSec());
+  } else {
+    ROS_WARN("[DLIO][Health] transition %s -> %s reason=%s t=%.6f",
+             this->healthStateToString(from_state),
+             this->healthStateToString(to_state),
+             reason.c_str(),
+             event_time.toSec());
+  }
+
+  this->publishHealthState();
+}
+
+void dlio::OdomNode::evaluateHealthState(const ros::Time& now_ros) {
+  std::lock_guard<std::mutex> lk(this->health_mtx_);
+
+  const bool anomaly_cleared = this->last_fault_time_.isZero()
+    || (now_ros - this->last_fault_time_).toSec() > this->health_clear_grace_sec_;
+
+  if (this->health_state_ == HealthState::DEGRADED && anomaly_cleared) {
+    this->transitionHealthState(HealthState::RUN, now_ros, "ANOMALY_CLEARED");
+  }
+}
+
+void dlio::OdomNode::reportFault(FaultCode code,
+                                 const ros::Time& event_time,
+                                 const std::string& detail,
+                                 bool trigger_degrade) {
+  uint64_t count_snapshot = 0;
+  {
+    std::lock_guard<std::mutex> lk(this->health_mtx_);
+
+    auto &evt = this->fault_events_[code];
+    evt.count += 1;
+    evt.last_trigger_time = event_time;
+    evt.last_detail = detail;
+    count_snapshot = evt.count;
+
+    if (trigger_degrade) {
+      this->last_fault_time_ = event_time;
+      this->last_fault_reason_ = this->faultCodeToString(code);
+    }
+
+    if (trigger_degrade && this->health_state_ == HealthState::RUN) {
+      this->transitionHealthState(HealthState::DEGRADED,
+                                  event_time,
+                                  this->last_fault_reason_);
+    }
+
+    ROS_WARN_THROTTLE(1.0,
+                      "[DLIO][Health][%s] count=%lu last_t=%.6f detail=%s",
+                      this->faultCodeToString(code),
+                      static_cast<unsigned long>(evt.count),
+                      evt.last_trigger_time.toSec(),
+                      evt.last_detail.c_str());
+  }
+
+  if (trigger_degrade) {
+    this->dumpBlackbox(code, event_time, detail, count_snapshot);
+  }
+}
+
+void dlio::OdomNode::checkLidarHealth(const sensor_msgs::PointCloud2ConstPtr& pc) {
+  if (!pc) {
+    return;
+  }
+
+  const ros::Time stamp_ros = pc->header.stamp;
+  const double stamp_sec = stamp_ros.toSec();
+
+  if (this->last_lidar_sensor_stamp_sec_ > 0.0 && stamp_sec <= this->last_lidar_sensor_stamp_sec_) {
+    this->reportFault(
+      FaultCode::STAMP_NOT_MONOTONIC,
+      stamp_ros,
+      (boost::format("sensor=lidar curr=%.9f prev=%.9f") % stamp_sec % this->last_lidar_sensor_stamp_sec_).str());
+  }
+
+  const uint64_t imu_in_window = this->imu_frames_since_last_lidar_.exchange(0, std::memory_order_relaxed);
+  if (this->lidar_frame_count_.load(std::memory_order_relaxed) > 0 && imu_in_window == 0) {
+    this->reportFault(
+      FaultCode::FRAME_MISMATCH,
+      stamp_ros,
+      (boost::format("lidar_frame=%lu imu_since_last_lidar=0")
+        % static_cast<unsigned long>(this->lidar_frame_count_.load(std::memory_order_relaxed) + 1)).str());
+  }
+
+  if (this->last_imu_sensor_stamp_sec_ > 0.0) {
+    const double sync_err = std::abs(stamp_sec - this->last_imu_sensor_stamp_sec_);
+    if (sync_err > this->time_sync_tolerance_sec_) {
+      this->reportFault(
+        FaultCode::TIME_SYNC_ERROR,
+        stamp_ros,
+        (boost::format("|lidar-imu|=%.6f tol=%.6f lidar=%.9f imu=%.9f")
+          % sync_err % this->time_sync_tolerance_sec_ % stamp_sec % this->last_imu_sensor_stamp_sec_).str());
+    }
+  }
+
+  this->last_lidar_sensor_stamp_sec_ = stamp_sec;
+  this->lidar_frame_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void dlio::OdomNode::checkImuHealth(const sensor_msgs::Imu::Ptr& imu) {
+  if (!imu) {
+    return;
+  }
+
+  const ros::Time stamp_ros = imu->header.stamp;
+  const double stamp_sec = stamp_ros.toSec();
+
+  if (this->last_imu_sensor_stamp_sec_ > 0.0) {
+    if (stamp_sec <= this->last_imu_sensor_stamp_sec_) {
+      this->reportFault(
+        FaultCode::STAMP_NOT_MONOTONIC,
+        stamp_ros,
+        (boost::format("sensor=imu curr=%.9f prev=%.9f") % stamp_sec % this->last_imu_sensor_stamp_sec_).str());
+    }
+
+    const double dt = stamp_sec - this->last_imu_sensor_stamp_sec_;
+    if (dt < this->imu_dt_min_sec_) {
+      const uint32_t consec = this->imu_dt_low_oob_consecutive_.fetch_add(1, std::memory_order_relaxed) + 1;
+      const int limit = (this->imu_dt_low_oob_consecutive_limit_ > 0) ? this->imu_dt_low_oob_consecutive_limit_ : 1;
+      const bool trigger_degrade = consec >= static_cast<uint32_t>(limit);
+      this->reportFault(
+        FaultCode::DT_OUT_OF_BOUNDS,
+        stamp_ros,
+        (boost::format("sensor=imu dt=%.6f bounds=[%.6f, %.6f] low_dt_consecutive=%u/%d")
+          % dt % this->imu_dt_min_sec_ % this->imu_dt_max_sec_ % static_cast<unsigned int>(consec)
+          % limit).str(),
+        trigger_degrade);
+    } else {
+      this->imu_dt_low_oob_consecutive_.store(0, std::memory_order_relaxed);
+      if (dt > this->imu_dt_max_sec_) {
+        this->reportFault(
+          FaultCode::DT_OUT_OF_BOUNDS,
+          stamp_ros,
+          (boost::format("sensor=imu dt=%.6f bounds=[%.6f, %.6f]")
+            % dt % this->imu_dt_min_sec_ % this->imu_dt_max_sec_).str());
+      }
+    }
+  }
+
+  this->last_imu_sensor_stamp_sec_ = stamp_sec;
+  this->imu_frame_count_.fetch_add(1, std::memory_order_relaxed);
+  this->imu_frames_since_last_lidar_.fetch_add(1, std::memory_order_relaxed);
+}
+
 void dlio::OdomNode::getParams() {
 
   // Version
@@ -308,6 +672,19 @@ void dlio::OdomNode::getParams() {
   ros::param::param<int>("~dlio/observe/queue_capacity", this->obs_queue_capacity_, 2);
   // Submap pool (buildKeyframesAndSubmap)
   ros::param::param<int>("~dlio/submap/queue_capacity", this->submap_queue_capacity_, 1);
+
+  // Health checks
+  ros::param::param<double>("~dlio/health/imu_dt_min", this->imu_dt_min_sec_, 0.00025);
+  ros::param::param<double>("~dlio/health/imu_dt_max", this->imu_dt_max_sec_, 0.02);
+  ros::param::param<int>("~dlio/health/imu_dt_low_oob_consecutive_limit", this->imu_dt_low_oob_consecutive_limit_, 10);
+  ros::param::param<double>("~dlio/health/time_sync_tolerance", this->time_sync_tolerance_sec_, 0.05);
+  ros::param::param<double>("~dlio/health/clear_grace_sec", this->health_clear_grace_sec_, 1.0);
+  ros::param::param<bool>("~dlio/degraded/close_metrics", this->degraded_close_metrics_, true);
+  ros::param::param<bool>("~dlio/degraded/close_debug", this->degraded_close_debug_, true);
+  ros::param::param<bool>("~dlio/degraded/close_submap", this->degraded_close_submap_, true);
+  ros::param::param<bool>("~dlio/blackbox/enabled", this->blackbox_enabled_, true);
+  ros::param::param<std::string>("~dlio/blackbox/output_dir", this->blackbox_output_dir_, "blackbox");
+  ros::param::param<double>("~dlio/blackbox/dump_cooldown_sec", this->blackbox_dump_cooldown_sec_, 30.0);
 
   // Extrinsics
   std::vector<float> t_default{0., 0., 0.};
@@ -482,6 +859,9 @@ void dlio::OdomNode::printThreadPoolStats(const ros::TimerEvent& /*e*/) {
 
 void dlio::OdomNode::publishPose(const ros::TimerEvent& e) {
 
+  const ros::Time eval_time = this->imu_stamp.isZero() ? ros::Time::now() : this->imu_stamp;
+  this->evaluateHealthState(eval_time);
+
   if (!this->imu_calibrated || !this->dlio_initialized)
     return;
   // nav_msgs::Odometry
@@ -523,6 +903,59 @@ void dlio::OdomNode::publishPose(const ros::TimerEvent& e) {
 
   this->pose_pub.publish(this->pose_ros);
 
+}
+
+void dlio::OdomNode::publishDiagnostics(const ros::TimerEvent& e) {
+  diagnostic_msgs::DiagnosticArray arr;
+  arr.header.stamp = ros::Time::now();
+
+  diagnostic_msgs::DiagnosticStatus st;
+  st.name = "dlio";
+  st.hardware_id = "direct_lidar_inertial_odometry";
+
+  std::string state_str;
+  std::string fault_code = "None";
+  uint64_t total_fault_count = 0;
+
+  {
+    std::lock_guard<std::mutex> lk(this->health_mtx_);
+    state_str = this->healthStateToString(this->health_state_);
+    if (this->health_state_ == HealthState::RUN) {
+      st.level = diagnostic_msgs::DiagnosticStatus::OK;
+      st.message = "OK";
+    } else if (this->health_state_ == HealthState::DEGRADED) {
+      st.level = diagnostic_msgs::DiagnosticStatus::WARN;
+      st.message = "DEGRADED";
+    } else {
+      st.level = diagnostic_msgs::DiagnosticStatus::WARN;
+      st.message = "DEGRADED";
+    }
+
+    if (this->last_fault_reason_ != "NONE") {
+      fault_code = this->last_fault_reason_;
+    }
+    for (const auto& kv : this->fault_events_) {
+      total_fault_count += kv.second.count;
+    }
+  }
+
+  diagnostic_msgs::KeyValue kv_state;
+  kv_state.key = "State";
+  kv_state.value = state_str;
+  st.values.push_back(kv_state);
+
+  diagnostic_msgs::KeyValue kv_fault;
+  kv_fault.key = "Fault Code";
+  kv_fault.value = fault_code;
+  st.values.push_back(kv_fault);
+
+  diagnostic_msgs::KeyValue kv_count;
+  kv_count.key = "Fault Count";
+  kv_count.value = std::to_string(total_fault_count);
+  st.values.push_back(kv_count);
+
+  arr.status.push_back(st);
+  this->diagnostics_pub.publish(arr);
 }
 
 void dlio::OdomNode::publishToROS(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud) {
@@ -845,7 +1278,14 @@ void dlio::OdomNode::deskewPointcloud() {
   // if there are no frames between the start and end of the sweep
   // that probably means that there's a sync issue
   if (frames.size() != timestamps.size()) {
-    ROS_FATAL("Bad time sync between LiDAR and IMU!");
+    this->reportFault(
+      FaultCode::TIME_SYNC_ERROR,
+      this->scan_header_stamp,
+      (boost::format("deskew frames=%lu timestamps=%lu scan_stamp=%.9f")
+        % static_cast<unsigned long>(frames.size())
+        % static_cast<unsigned long>(timestamps.size())
+        % this->scan_stamp).str());
+    ROS_ERROR_THROTTLE(1.0, "Bad time sync between LiDAR and IMU! entering DEGRADED path");
 
     this->T_prior = this->T;
     pcl::transformPointCloud (*deskewed_scan_, *deskewed_scan_, this->T_prior * this->extrinsics.baselink2lidar_T);
@@ -908,11 +1348,17 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   // ROS_WARN("Received PointCloud! Timestamp: %f", pc->header.stamp.toSec());
   if (!mission_selected) return;
 
+  // Avoid startup false positives while IMU is still calibrating.
+  if (this->dlio_initialized) {
+    this->checkLidarHealth(pc);
+    this->evaluateHealthState(pc->header.stamp);
+  }
+
   std::unique_lock<decltype(this->main_loop_running_mutex)> lock(main_loop_running_mutex);
   this->main_loop_running = true;
   lock.unlock();
 
-  double then = ros::Time::now().toSec();
+  const auto callback_start_tp = std::chrono::steady_clock::now();
 
   if (this->first_scan_stamp == 0.) {
     this->first_scan_stamp = pc->header.stamp.toSec();
@@ -929,17 +1375,26 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   // Preprocess points
   this->preprocessPoints();
 
+  const uint32_t filtered_points = this->current_scan
+    ? static_cast<uint32_t>(this->current_scan->points.size())
+    : 0;
+
   if (!this->first_valid_scan) {
     return;
   }
 
   if (this->current_scan->points.size() <= this->gicp_min_num_points_) {
-    ROS_FATAL("Low number of points in the cloud!");
+    this->transitionHealthState(HealthState::DEGRADED,
+                                pc->header.stamp,
+                                "LOW_POINT_COUNT");
+    ROS_ERROR_THROTTLE(1.0, "Low number of points in the cloud! degraded mode");
     return;
   }
 
+  const bool degraded_now = this->isDegradedState();
+
   // Compute metrics opportunistically; drop oldest when the background queue is saturated.
-  if (this->obs_pool_) {
+  if (this->obs_pool_ && !(degraded_now && this->degraded_close_metrics_)) {
     const auto metrics_enq_tp = std::chrono::steady_clock::now();
     const bool metrics_accepted = this->obs_pool_->enqueue(
       [this, metrics_enq_tp]() {
@@ -985,7 +1440,11 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   // Build keyframe normals and submap if needed (and if we're not already waiting)
   if (this->new_submap_is_ready) {
     this->main_loop_running = false;
-    this->scheduleSubmapBuild(this->state, false);
+    if (!(degraded_now && this->degraded_close_submap_)) {
+      this->scheduleSubmapBuild(this->state, false);
+    } else {
+      ROS_WARN_THROTTLE(5.0, "[DLIO][DEGRADED] submap build disabled by /dlio/degraded/close_submap");
+    }
   } else {
     lock.lock();
     this->main_loop_running = false;
@@ -1093,11 +1552,12 @@ void dlio::OdomNode::callbackPointCloud(const sensor_msgs::PointCloud2ConstPtr& 
   }
 
   // Update some statistics
-  this->comp_times.push_back(ros::Time::now().toSec() - then);
+  const auto callback_end_tp = std::chrono::steady_clock::now();
+  this->comp_times.push_back(std::chrono::duration<double>(callback_end_tp - callback_start_tp).count());
   this->gicp_hasConverged = this->gicp.hasConverged();
 
   // Debug work is best-effort; drop oldest frame under backpressure.
-  if (this->obs_pool_) {
+  if (this->obs_pool_ && !(degraded_now && this->degraded_close_debug_)) {
     const auto debug_enq_tp = std::chrono::steady_clock::now();
     const bool debug_accepted = this->obs_pool_->enqueue(
       [this, debug_enq_tp]() {
@@ -1237,6 +1697,10 @@ void dlio::OdomNode::callbackImu(const sensor_msgs::Imu::ConstPtr& imu_raw) {
   // IMU calibration procedure - do for three seconds
   if (!this->imu_calibrated) {
 
+    // Keep frame counters active during calibration to avoid lidar/imu frame mismatch false alarms.
+    this->imu_frame_count_.fetch_add(1, std::memory_order_relaxed);
+    this->imu_frames_since_last_lidar_.fetch_add(1, std::memory_order_relaxed);
+
     //这里的static保证了在多次调用callbackImu时，对这些变量的值的修改会被保留和更新，直到满足条件后进行IMU校准。
     static int num_samples = 0;
     static Eigen::Vector3f gyro_avg (0., 0., 0.);
@@ -1325,6 +1789,9 @@ void dlio::OdomNode::callbackImu(const sensor_msgs::Imu::ConstPtr& imu_raw) {
     }
 
   } else {
+
+    this->checkImuHealth(imu);
+    this->evaluateHealthState(imu->header.stamp);
 
     double dt = imu->header.stamp.toSec() - this->prev_imu_stamp;
     if (dt == 0) { dt = 1.0/200.0; }

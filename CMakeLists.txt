@@ -41,6 +41,7 @@ find_package(Threads REQUIRED)
 find_package(catkin REQUIRED COMPONENTS
   roscpp
   std_msgs
+  diagnostic_msgs
   sensor_msgs
   geometry_msgs
   nav_msgs
@@ -68,6 +69,7 @@ catkin_package(
   CATKIN_DEPENDS
     roscpp
     std_msgs
+    diagnostic_msgs
     sensor_msgs
     geometry_msgs
     pcl_ros

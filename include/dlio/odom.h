@@ -20,6 +20,7 @@
 #include <atomic>
 #include <thread>
 #include <memory>
+#include <map>
 #include "dlio/thread_pool.h"
 
 
@@ -34,6 +35,24 @@ public:
 
 private:
 
+  enum class FaultCode {
+    TIME_SYNC_ERROR,
+    DT_OUT_OF_BOUNDS,
+    STAMP_NOT_MONOTONIC,
+    FRAME_MISMATCH,
+  };
+
+  struct FaultEvent {
+    uint64_t count = 0;
+    ros::Time last_trigger_time;
+    std::string last_detail;
+  };
+
+  enum class HealthState {
+    RUN,
+    DEGRADED,
+  };
+
   struct State;
   struct ImuMeas;
 //rosparam获取yaml参数
@@ -44,10 +63,31 @@ private:
   void callbackImu(const sensor_msgs::Imu::ConstPtr& imu);
   void callbackMission(const std_msgs::Int16& msg);
 
+  void checkLidarHealth(const sensor_msgs::PointCloud2ConstPtr& pc);
+  void checkImuHealth(const sensor_msgs::Imu::Ptr& imu);
+  void reportFault(FaultCode code,
+                   const ros::Time& event_time,
+                   const std::string& detail,
+                   bool trigger_degrade = true);
+  const char* faultCodeToString(FaultCode code) const;
+  const char* healthStateToString(HealthState state) const;
+  void transitionHealthState(HealthState to_state,
+                             const ros::Time& event_time,
+                             const std::string& reason,
+                             double dt = -1.0);
+  void evaluateHealthState(const ros::Time& now_ros);
+  void publishHealthState();
+  bool isDegradedState();
+  void dumpBlackbox(FaultCode code,
+                    const ros::Time& event_time,
+                    const std::string& detail,
+                    uint64_t fault_count_snapshot);
+
 //发布函数：发布位姿、发布点云、发布关键帧
 
   void publishPose(const ros::TimerEvent& e);
   void printThreadPoolStats(const ros::TimerEvent& e);
+  void publishDiagnostics(const ros::TimerEvent& e);
 //
   void publishToROS(pcl::PointCloud<PointType>::ConstPtr published_cloud, Eigen::Matrix4f T_cloud);
 //发布处理后并转换坐标系后的点云
@@ -126,6 +166,7 @@ private:
   ros::NodeHandle nh;
   ros::Timer publish_timer;//发布位姿的定时器
   ros::Timer stats_timer_;  // 定期打印线程池统计
+  ros::Timer diagnostics_timer_; // diagnostics 周期发布
 
   // Subscribers
   ros::Subscriber lidar_sub;
@@ -136,6 +177,8 @@ private:
   ros::Publisher odom_pub;
   ros::Publisher pose_pub;
   ros::Publisher path_pub;
+  ros::Publisher health_state_pub;
+  ros::Publisher diagnostics_pub;
   ros::Publisher kf_pose_pub;
   ros::Publisher kf_cloud_pub;
   ros::Publisher deskewed_pub;
@@ -264,6 +307,36 @@ private:
   std::vector<double> comp_times;
   std::vector<double> imu_rates;
   std::vector<double> lidar_rates;
+
+  // S3-2 health checks
+  std::map<FaultCode, FaultEvent> fault_events_;
+  std::atomic<uint64_t> lidar_frame_count_{0};
+  std::atomic<uint64_t> imu_frame_count_{0};
+  std::atomic<uint64_t> imu_frames_since_last_lidar_{0};
+  double last_lidar_sensor_stamp_sec_ = -1.0;
+  double last_imu_sensor_stamp_sec_ = -1.0;
+  double imu_dt_min_sec_ = 0.002; // 200Hz IMU 期望 dt≈0.005s，保留合理下界
+  double imu_dt_max_sec_ = 0.02;  // 50 Hz
+  int imu_dt_low_oob_consecutive_limit_ = 10;
+  std::atomic<uint32_t> imu_dt_low_oob_consecutive_{0};
+  double time_sync_tolerance_sec_ = 0.05;
+  double health_clear_grace_sec_ = 1.0;
+  bool degraded_close_metrics_ = true;
+  bool degraded_close_debug_ = true;
+  bool degraded_close_submap_ = true;
+  HealthState health_state_ = HealthState::RUN;
+  ros::Time last_fault_time_;
+  std::string last_fault_reason_ = "NONE";
+
+  // Lightweight blackbox (fault snapshot)
+  bool blackbox_enabled_ = true;
+  std::string blackbox_output_dir_ = "blackbox";
+  double blackbox_dump_cooldown_sec_ = 5.0;
+  ros::Time last_blackbox_dump_time_;
+  std::atomic<uint64_t> blackbox_seq_{0};
+  std::mutex blackbox_mtx_;
+
+  std::mutex health_mtx_;
 
   double first_scan_stamp;
   double elapsed_time;

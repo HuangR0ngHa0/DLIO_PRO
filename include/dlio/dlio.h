@@ -12,6 +12,7 @@
 
 // SYSTEM
 #include <atomic>
+#include <algorithm>
 
 #ifdef HAS_CPUID
 #include <cpuid.h>
@@ -25,11 +26,16 @@
 #include <ios>
 #include <iostream>
 #include <mutex>
+#include <deque>
 #include <signal.h>
 #include <sstream>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+#include <cmath>
+#include <cerrno>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/times.h>
 #include <sys/vtimes.h>
 #include <thread>
@@ -46,6 +52,10 @@ std::string to_string_with_precision(const T a_value, const int n = 6)
 // ROS
 #include <ros/ros.h>
 #include <std_msgs/Int16.h>
+#include <std_msgs/String.h>
+#include <diagnostic_msgs/DiagnosticArray.h>
+#include <diagnostic_msgs/DiagnosticStatus.h>
+#include <diagnostic_msgs/KeyValue.h>
 #include <nav_msgs/Odometry.h>
 #include <geometry_msgs/PoseStamped.h>
 #include <geometry_msgs/PoseArray.h>
